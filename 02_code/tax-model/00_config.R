@@ -40,7 +40,7 @@ age_elasticities <- function(ages, estimate, interval) {
               ci_max = ifelse(active, interval[2], 0))
 }
 init_elasticities <- age_elasticities(18:25, -0.423, c(-0.811, -0.036))
-cess_elasticities <- age_elasticities(26:99, 1.11, c(1.281, 3.049))
+cess_elasticities <- age_elasticities(26:99, 1.11, c(0.405, 1.815))
 intensity_elasticities <- age_elasticities(0:99, -0.28, c(-0.42, -0.14))
 
 state_lookup <- data.frame(
