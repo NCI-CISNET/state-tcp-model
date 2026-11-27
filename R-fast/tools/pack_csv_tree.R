@@ -12,7 +12,12 @@
 #
 # usage: Rscript R-fast/tools/pack_csv_tree.R --src=<csv tree> --out=<folder> [--us=stored|derived|none]
 #          [--areas=AK,CA] [--groups=2026,2040] [--population-csv=<file>] [--max-year=2100]
-#          [--workers=8] [--coef-hit-rate=0.995] [--coef-max-rel=0.005]
+#          [--workers=8] [--target=csv|display] [--coef-hit-rate=0.995] [--coef-max-rel=0.005]
+#          [--coef-rel-tol=5e-5] [--coef-series-floor=5e-5] [--coef-family-floor=1e-5] [--coef-zero-floor=1e-4]
+#          [--coef-strict=1e-3] [--split-bytes=3e6]
+#   --split-bytes: one file per area instead of one per group when the group's file would be larger.
+#   --target=display packs to what the app shows (pack_display_opts()) instead of the CSVs' printed
+#   digits (csv, the default); the floors override its defaults.
 #   --population-csv defaults to inputs.population_csv in R-fast/config.yml.
 fast_dir <- dirname(dirname(normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1]))))
 source(file.path(fast_dir, "lib", "packages.R"))
@@ -28,11 +33,19 @@ out <- settings$get("pack", "out", type = "path", required = TRUE)
 us_mode <- settings$get("pack", "us", default = "stored")
 if (!us_mode %in% c("stored", "derived", "none")) stop("--us must be stored, derived or none")
 workers <- settings$get("pack", "workers", type = "int", default = min(8, detectCores(), na.rm = TRUE))
-opts <- pack_default_opts
+target <- settings$get("pack", "target", default = "csv")
+if (!target %in% c("csv", "display")) stop("--target must be csv or display")
+opts <- if (target == "display") pack_display_opts() else pack_default_opts
 opts$workers <- workers
 opts$max_year <- settings$get("pack", "max_year", type = "int", default = opts$max_year)
 opts$hit_rate <- settings$get("pack", "coef_hit_rate", type = "nums", default = opts$hit_rate)
 opts$max_rel <- settings$get("pack", "coef_max_rel", type = "nums", default = opts$max_rel)
+opts$rel_tol <- settings$get("pack", "coef_rel_tol", type = "nums", default = opts$rel_tol)
+opts$series_floor <- settings$get("pack", "coef_series_floor", type = "nums", default = opts$series_floor)
+opts$split_bytes <- settings$get("pack", "split_bytes", type = "nums", default = opts$split_bytes)
+opts$strict <- settings$get("pack", "coef_strict", type = "nums", default = opts$strict)
+opts$family_floor <- settings$get("pack", "coef_family_floor", type = "nums", default = opts$family_floor)
+opts$zero_floor <- settings$get("pack", "coef_zero_floor", type = "nums", default = opts$zero_floor)
 
 subdirs <- function(d) list.dirs(d, full.names = FALSE, recursive = FALSE)
 all_areas <- sort(grep("^[A-Z]{2}$", subdirs(src), value = TRUE), method = "radix")
@@ -126,8 +139,8 @@ stats <- pack_write(out, res, prefixes, us, groups_in_path, opts,
                     source = paste("tcp-model-code R-fast/tools/pack_csv_tree.R", src))
 for (t in names(stats)) {
   s <- stats[[t]]
-  message(sprintf("%-20s %s%% of values to 4 significant figures, largest error %.4f%%, rank %d-%d (mean %.2f)",
-                  t, format(s$pctSig4), 100 * s$maxRelativeError, s$rankMin, s$rankMax, s$rankMean))
+  message(sprintf("%-20s %s%% of values within target, largest error %.4f%%, rank %d-%d (mean %.2f), %d patched series (%d values)",
+                  t, format(s$pctSig4), 100 * s$maxRelativeError, s$rankMin, s$rankMax, s$rankMean, as.integer(s$patches), as.integer(s$patchValues)))
 }
 sizes <- file.size(list.files(out, full.names = TRUE, recursive = TRUE))
 message(sprintf("%s: %d files, %.2f MB (%.1fs)", out, length(sizes), sum(sizes) / 1e6, as.numeric(difftime(Sys.time(), t0, units = "secs"))))

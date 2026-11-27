@@ -45,8 +45,14 @@ Taxes leaves the US to the browser (`--us=derived`, with `inputs.population_csv`
 
 ```bash
 Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/taxes/2.0.4 --out=/path/to/taxes/2.0.4-packed --us=derived
-Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/airlaws/2.0.1 --out=/path/to/airlaws/2.0.1-packed
+Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/airlaws/2.0.1 --out=/path/to/airlaws/2.0.1-packed --target=display --split-bytes=5e5
+Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/tcexp/2.0.1 --out=/path/to/tcexp/2.0.1-packed --target=display
 ```
+
+`--target=display` (air laws, expenditure: 4–6× smaller) packs to what the app shows rather than
+the CSVs' printed digits: a coarse fit plus the stored residuals of every scenario's curve still off
+by more than 0.1% of its own largest value, and scenarios with next to no effect as exact zeros
+(`pack_display_opts()` in `lib/coefficients.R`).
 
 ## Files
 

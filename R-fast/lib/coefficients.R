@@ -41,17 +41,33 @@
 #   common.gz.zip    same container: static values per area, table, column, series (sections
 #                    staticSign, staticLog), and for a derived US the population weights by sex on
 #                    the results rows (weightSign, weightLog).
+#   Display target only (pack_display_opts()): group files have a patch section (per area and table:
+#   count, then per patched scenario series the series id step, scenario, step's power of two (4096:
+#   all 0) and the residuals as 2nd differences, added after the fit), and quant.zero: a scenario's
+#   series whose values all stay below zero x the largest row scale of the series decodes as 0.
 # The US is either stored like a state or (taxes) derived in the browser from the states: deaths
 # and lyg summed, results weighted by population, as us_results.R computes them.
 
 pack_sig4 <- 5e-5
 pack_noise <- 1e-12
+pack_patch_zero <- 4096L
 pack_key_columns <- c("year", "age", "cohort", "policy_year")
 
 pack_default_opts <- list(rel_tol = 5e-5, hit_rate = 0.995, max_rel = 0.005, max_year = 2100L,
                           q_coef = 1e-5, q_scale = 5e-5, q_fine = 2^-18, order_coef = 3L, order_scale = 3L,
                           order_fine = 3L, series_floor = 5e-5, ulp_tolerance = 2, gzip_level = 9L, workers = 8L,
-                          split_bytes = 3e6)
+                          split_bytes = 3e6, family_floor = 0, zero_floor = 0, strict = 0)
+
+# Accuracy for what the app shows rather than the CSVs' printed digits, in two layers. A coarse
+# fit allows errors up to family_floor x the largest value of a series over all scenarios (the
+# cheapest of 0.05%, 0.2%, 0.5% and 1% per table), which is fine for the large scenarios but not for small
+# ones; then every scenario's series still off by more than strict = 0.1% of its own largest value
+# (its chart height) gets its residual stored (patches). Scenarios with next to no effect (below
+# 0.1% of the series' largest over all scenarios) are drawn as flat zero lines.
+pack_display_opts <- function(opts = pack_default_opts) {
+  utils::modifyList(opts, list(rel_tol = 5e-4, series_floor = 2e-3, family_floor = c(5e-4, 2e-3, 5e-3, 1e-2),
+                               zero_floor = 1e-3, max_rel = 0.05, strict = 1e-3))
+}
 
 pack_f32 <- function(x) {
   readBin(writeBin(as.numeric(x), raw(), size = 4, endian = "little"), "double", n = length(x), size = 4,
@@ -148,6 +164,7 @@ pack_layout <- function(lab, max_year) {
 # series id per row) for that scenario: invisible on its chart, and 4 significant figures for any
 # value above a tenth of the series' largest.
 pack_fit <- function(X, opts, atol = 0, seg = NULL) {
+  atol0 <- atol
   noise <- pack_noise * max(abs(X), 0)
   big <- abs(X) > noise
   # max_rel is checked on values large enough for it to mean something: atol / max_rel and 1% of
@@ -164,10 +181,34 @@ pack_fit <- function(X, opts, atol = 0, seg = NULL) {
   e <- round(log2(scale[live]) / opts$q_scale)
   s <- 2^(e * opts$q_scale)
   Dn <- X[live, , drop = FALSE] / s
-  score <- function(R) {
+  # Display target: errors up to family_floor x the series' largest value over all scenarios (its
+  # family) are allowed, and a scenario's series whose decoded values all stay below zero_floor x
+  # that largest value is decoded as exactly 0 (the reader does the same from the row scales), so
+  # scenarios with next to no effect draw flat lines instead of fitting noise.
+  zthr <- 0
+  if (!is.null(seg) && length(X) && (opts$family_floor > 0 || opts$zero_floor > 0)) {
+    S <- numeric(nrow(X))
+    S[live] <- s
+    fmax <- ave(S, seg, FUN = max)
+    if (opts$family_floor > 0) {
+      atol <- pmax(atol, opts$family_floor * fmax)
+      meaningful <- meaningful & abs(X) > opts$family_floor * fmax / opts$max_rel
+    }
+    zthr <- opts$zero_floor * fmax
+  }
+  snap <- function(R) {
+    if (!any(zthr > 0)) return(R)
+    rmax <- matrix(apply(abs(R), 2, function(x) ave(x, seg, FUN = max)), nrow(R))
+    R[rmax < zthr] <- 0
+    R
+  }
+  score <- function(R, snapped = TRUE) {
+    if (snapped) R <- snap(R)
     err <- abs(R - X)
     rel <- err / abs(X)
-    rel[!big | err <= atol] <- 0
+    # A snapped series decodes as 0; it was below zthr give or take the allowed error.
+    tol <- if (any(zthr > 0)) atol + (R == 0 & X != 0) * zthr else atol
+    rel[!big | err <= tol] <- 0
     c(hits = sum(rel <= opts$rel_tol), n = length(X), max_rel = max(0, rel[meaningful]))
   }
   good <- function(a) a[["hits"]] >= opts$hit_rate * a[["n"]] && a[["max_rel"]] <= opts$max_rel
@@ -239,7 +280,57 @@ pack_fit <- function(X, opts, atol = 0, seg = NULL) {
     f <- better(f, pick)
     if (pick$ok) break
   }
-  list(live = live, e = e, C = f$C, V = f$V, rank = ncol(f$V), accuracy = f$a, q_coef = f$q)
+  # Second layer: each scenario's series (a curve) still off by more than strict x its own largest
+  # value (or its printed precision) after the fit gets its residual stored, in steps of a power of
+  # two no larger than that, so every chart and its end value come out as the CSV's.
+  patches <- NULL
+  if (opts$strict > 0 && !is.null(seg) && length(X)) {
+    R <- matrix(0, nrow(X), ncol(X))
+    if (ncol(f$V)) R[live, ] <- (f$C * f$q) %*% t(f$V) * s
+    R <- snap(R)
+    own <- matrix(apply(abs(X), 2, function(x) ave(x, seg, FUN = max)), nrow(X))
+    tol <- pmax(atol0, opts$strict * own)
+    ok <- abs(R - X) <= tol | (R == 0 & own < 2 * zthr)
+    bad <- which(!matrix(apply(ok, 2, function(o) tapply(o, seg, all)), ncol = ncol(X)), arr.ind = TRUE)
+    segs <- sort(unique(seg))
+    if (nrow(bad)) {
+      bad <- bad[order(bad[, 1], bad[, 2]), , drop = FALSE]
+      patches <- lapply(seq_len(nrow(bad)), function(i) {
+        sg <- segs[bad[i, 1]]
+        j <- bad[i, 2]
+        ix <- which(seg == sg)
+        # A series that is all 0 in the CSV is set to 0 (step pack_patch_zero, no values).
+        if (!(own[ix[1], j] > 0)) return(list(seg = sg, job = j - 1L, e = pack_patch_zero, ints = numeric(0)))
+        step_e <- floor(log2(max(opts$strict * own[ix[1], j], if (is.matrix(atol0)) max(atol0[ix, j]) else atol0, 1e-300)))
+        ints <- round((X[ix, j] - R[ix, j]) / 2^step_e)
+        list(seg = sg, job = j - 1L, e = step_e, ints = ints)
+      })
+      for (p in patches) {
+        ix <- which(seg == p$seg)
+        R[ix, p$job + 1L] <- if (p$e == pack_patch_zero) 0 else R[ix, p$job + 1L] + p$ints * 2^p$e
+      }
+    }
+    f$a <- score(R, snapped = FALSE)
+  }
+  list(live = live, e = e, C = f$C, V = f$V, rank = ncol(f$V), accuracy = f$a, q_coef = f$q, patches = patches)
+}
+
+# With patches (strict > 0) the base fit can be coarser or finer: a looser family floor means a
+# lower rank and more patched series. Fits once per family floor (opts$family_floor may list
+# several) and keeps the one with the fewest encoded bytes (coefficients, basis and patches, before
+# gzip).
+pack_fit_cheapest <- function(X, opts, atol, seg) {
+  if (length(opts$family_floor) < 2) return(pack_fit(X, opts, atol, seg))
+  best <- NULL
+  for (ff in opts$family_floor) {
+    f <- pack_fit(X, utils::modifyList(opts, list(family_floor = ff)), atol, seg)
+    sl <- seg[f$live]
+    coef_bytes <- sum(vapply(seq_len(f$rank), function(k) length(pack_varints(pack_diff(f$C[, k], sl, opts$order_coef))), numeric(1)))
+    patch_bytes <- sum(vapply(f$patches, function(p) length(pack_varints(c(1, p$job, p$e, pack_diff(p$ints, rep(0L, length(p$ints)), 2)))), numeric(1)))
+    f$cost <- coef_bytes + 4 * ncol(X) * f$rank + patch_bytes
+    if (is.null(best) || f$cost < best$cost) best <- f
+  }
+  best
 }
 
 # How a table's value columns are stored, from its CSV value column names.
@@ -357,14 +448,14 @@ pack_area <- function(tables, tags, tag_job, opts) {
         atol <- opts$ulp_tolerance * matrix(atol, ncol = length(tab$ulp))
       }
       seg <- rep(seq_along(fitted) - 1L, each = length(rows)) * nrow(lay$series) + lay$seg
-      fit <- pack_fit(X, opts, atol, seg)
+      fit <- pack_fit_cheapest(X, opts, atol, seg)
       e <- rep(NA_real_, nrow(X))
       e[fit$live] <- fit$e
       C <- matrix(NA_real_, nrow(X), fit$rank)
       C[fit$live, ] <- fit$C
       out$groups[[g]][[t]] <- list(rank = fit$rank, jobs = ncol(X), accuracy = fit$accuracy, layout = lay, q_coef = fit$q_coef,
                                    fitted = fitted, spec = spec, seg = seg,
-                                   live = fit$live, e = e, C = C, V = fit$V)
+                                   live = fit$live, e = e, C = C, V = fit$V, patches = fit$patches)
     }
     out$static[[t]] <- list(columns = static, labels = if (length(static)) union$labels,
                             values = if (length(static)) union$values[, static, drop = FALSE])
@@ -406,7 +497,15 @@ pack_encode_table <- function(fits, opts) {
       streams[[k]] <- pack_varints(best)
       refs[k] <- ref
     }
-    list(mask = pack_varints(pack_diff(live, f$seg, 1)), scale = streams[[1]],
+    # Patches: count, then per patch (by series, then scenario) the series id step from the last,
+    # the 0-based scenario, the step's power of two, and the residuals as 2nd differences.
+    pv <- c(length(f$patches), unlist(lapply(seq_along(f$patches), function(i) {
+      p <- f$patches[[i]]
+      # seg is 1-based within each column (pack_layout); the reader counts series from 0.
+      prev <- if (i > 1) f$patches[[i - 1]]$seg else 1
+      c(p$seg - prev, p$job, p$e, pack_diff(p$ints, rep(0L, length(p$ints)), 2))
+    })))
+    list(mask = pack_varints(pack_diff(live, f$seg, 1)), scale = streams[[1]], patch = pack_varints(pv),
          coef = unlist(streams[-1], use.names = FALSE), refs = refs,
          basis = writeBin(as.vector(t(f$V)), raw(), size = 4, endian = "little"))
   })
@@ -521,10 +620,13 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
     })
     sec <- function(name) unlist(lapply(file_areas, function(st) lapply(table_names, function(t) enc[[t]][[st]][[name]])), use.names = FALSE)
     header <- list(format = "tcp-policy-packed", formatVersion = 4L, file = "group", group = g, maxYear = opts$max_year,
-                   quant = list(coef = opts$q_coef, scale = opts$q_scale, orderCoef = opts$order_coef, orderScale = opts$order_scale),
+                   quant = c(list(coef = opts$q_coef, scale = opts$q_scale, orderCoef = opts$order_coef, orderScale = opts$order_scale),
+                             if (opts$zero_floor > 0) list(zero = opts$zero_floor)),
                    tags = if (same_tags) I(all_tags[[1]]), tables = tables, areas = area_hdr)
     dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
-    pack_write_file(path, header, list(mask = sec("mask"), scale = sec("scale"), coef = sec("coef"), basis = sec("basis")), opts)
+    sections <- list(mask = sec("mask"), scale = sec("scale"), coef = sec("coef"), basis = sec("basis"))
+    if (opts$strict > 0) sections$patch <- sec("patch")
+    pack_write_file(path, header, sections, opts)
   }
   # Each group is one file or, when any would be over split_bytes (and the US is not built from the
   # states, which needs them all), one file per area so a view loads only its area.
@@ -579,11 +681,12 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
 
   stats <- lapply(setNames(nm = table_names), function(t) {
     s <- do.call(rbind, lapply(states, function(st) do.call(rbind, lapply(areas[[st]]$groups, function(gr) {
-      c(gr[[t]]$accuracy, rank = gr[[t]]$rank)
+      c(gr[[t]]$accuracy, rank = gr[[t]]$rank, patches = length(gr[[t]]$patches),
+        patchValues = sum(vapply(gr[[t]]$patches, function(p) length(p$ints), numeric(1))))
     }))))
     list(values = sum(s[, "n"]), pctSig4 = round(100 * sum(s[, "hits"]) / sum(s[, "n"]), 4),
          maxRelativeError = max(s[, "max_rel"]), rankMin = min(s[, "rank"]), rankMax = max(s[, "rank"]),
-         rankMean = round(mean(s[, "rank"]), 2))
+         rankMean = round(mean(s[, "rank"]), 2), patches = sum(s[, "patches"]), patchValues = sum(s[, "patchValues"]))
   })
   manifest <- list(
     format = "tcp-policy-packed", formatVersion = 4L, source = source,
@@ -592,7 +695,8 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
     areas = I(sort(c(states, if (identical(us$mode, "derived")) "US"), method = "radix")), us = us$mode,
     files = list(common = "common.gz.zip", group = if (split) "{group}/{area}.gz.zip" else "{group}.gz.zip"),
     target = list(relativeError = opts$rel_tol, hitRate = opts$hit_rate, maxRelativeError = opts$max_rel,
-                  noise = pack_noise, seriesFloor = opts$series_floor, ulpTolerance = opts$ulp_tolerance),
+                  noise = pack_noise, seriesFloor = opts$series_floor, ulpTolerance = opts$ulp_tolerance,
+                  familyFloor = max(opts$family_floor), zeroFloor = opts$zero_floor, strict = opts$strict),
     quant = opts[c("q_coef", "q_scale", "q_fine", "order_coef", "order_scale", "order_fine")],
     stats = stats, bytes = lapply(bytes, as.numeric), totalBytes = sum(unlist(bytes)))
   writeLines(jsonlite::toJSON(manifest, auto_unbox = TRUE, pretty = TRUE, digits = NA), file.path(dir, "manifest.json"))
