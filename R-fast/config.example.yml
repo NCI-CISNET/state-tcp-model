@@ -11,6 +11,8 @@ inputs:
 # run_tax_grid.R: TCP tool files for the price-per-pack x added-tax grid.
 grid:
   final_dir: /path/to/tcp-data/data/taxes/<version>   # TCP tool tree: <ST>/<year>/<type>/*.csv
+  coef_dir: /path/to/tcp-data/data/taxes/<version>-packed   # TCP tool data packed (~4 MB); see README
+  # coef_max_year: 2100     # last year kept in the packed data (the tool's charts end at 2100)
   # raw_dir: /path/to/raw                             # optional: per-scenario CSVs, as the original runs wrote
   states: all                                         # or a list: [AK, CA]
   policy_years: [2026, 2027, 2028, 2029, 2030, 2035, 2040]

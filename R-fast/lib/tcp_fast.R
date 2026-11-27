@@ -14,10 +14,15 @@
 #   - The cohort model no longer builds m_output (a character matrix nothing reads); it is NULL.
 #   - runstates(full = FALSE) skips everything the TCP tool files do not use: the former-smoker
 #     prevalence arrays, the never-smoker age-period matrix, df_mort.outputs and
-#     df_CSprevs.by.state.
+#     df_CSprevs.by.state. Its prevalence objects hold only m_popAP and m_smokersAP, and its
+#     baseline is run the same lean way.
+#   - With the compiled kernel, a lean policy run starts from the baseline's compartments in the
+#     year before the policy first changes any input, since every earlier year is the baseline's
+#     (tcp_kernel()).
 #   - tcp_tables() builds the same tables as generate_TCPoutput() for many scenarios of one state:
 #     the row layout and baseline columns, which do not depend on the scenario, are computed once
-#     per state and policy year.
+#     per state and policy year. tcp_tables_scenario() gives the same tables straight from a
+#     scenario's policy effects, with the kernel returning only the cells the tables read.
 #   - generate_TCPoutput() only creates output directories when write_files = TRUE.
 
 startbc <- 1908
@@ -50,6 +55,8 @@ abbr_to_fips <- function(abbr) {
 .ap_lin <- .r + (.b + .r - 2) * 100
 .ac_lin <- .r + (.b - 1) * 100
 .ap_lin3 <- rep(.ap_lin, 40) + rep((0:39) * 100 * (.nc + 100), each = length(.ap_lin))
+.ap_years <- as.character(startbc:endyear)
+.ac_dimnames <- list(as.character(0:99), as.character(startbc:endbc))
 
 # Index sets for ap_to_ac() on the 100 x 193 SAD/YLL matrices.
 .ac_c <- rep(1:.nc, each = 100)
@@ -99,31 +106,44 @@ use_kernel <- function() {
 
 .cache <- new.env()
 
-# Survival probabilities (1 - death probability) by age and cohort. surv*_t are laid out for the
-# R recurrence in cohort_prevs(); survNS_ac and survCS_ac are age x cohort for the kernel, and
-# survYSQ_jt is years since quit x age x cohort, the kernel's layout for former smokers.
+# Survival probabilities (1 - death probability) by age and cohort: survNS_ac and survCS_ac are
+# age x cohort, and survYSQ_jt is years since quit x age x cohort, the kernel's layout for former
+# smokers. The R recurrence's layouts are added by r_layouts() when it runs.
 prepare_mortality <- function(p_mortNS_AC, p_mortCS_AC, p_mortYSQ_AC) {
   cohs <- startbc:endbc
-  mY <- array(0, c(100, .nc, 40))
-  rY <- split(seq_len(dim(p_mortYSQ_AC)[1]), p_mortYSQ_AC[, 1, 1])
-  rNS <- split(seq_len(nrow(p_mortNS_AC)), p_mortNS_AC[, 1])
-  rCS <- split(seq_len(nrow(p_mortCS_AC)), p_mortCS_AC[, 1])
-  for (k in seq_along(cohs)) mY[, k, ] <- p_mortYSQ_AC[rY[[as.character(cohs[k])]], 5, ]
-  mNS <- vapply(cohs, function(k) p_mortNS_AC[rNS[[as.character(k)]], 5], numeric(100))
-  mCS <- vapply(cohs, function(k) p_mortCS_AC[rCS[[as.character(k)]], 5], numeric(100))
-  sY <- 1 - mY
-  list(survNS_ac = 1 - mNS, survCS_ac = 1 - mCS, survYSQ_jt = aperm(sY, c(3, 1, 2)),
-       survNS_t = t(1 - mNS), survCS_t = t(1 - mCS),
-       survYSQ_t = matrix(aperm(sY, c(2, 3, 1)), .nc * 40, 100))
+  # Each cohort's rows, in file order (as split() by cohort gives them).
+  cohort_rows <- function(coh) {
+    code <- match(as.character(coh), as.character(cohs))
+    o <- order(code, method = "radix", na.last = NA)
+    n <- tabulate(code, length(cohs))
+    if (any(n != 100)) stop("expected 100 ages for every cohort ", startbc, "-", endbc)
+    o
+  }
+  rY <- cohort_rows(p_mortYSQ_AC[, 1, 1])
+  mNS <- matrix(p_mortNS_AC[cohort_rows(p_mortNS_AC[, 1]), 5], 100, .nc)
+  mCS <- matrix(p_mortCS_AC[cohort_rows(p_mortCS_AC[, 1]), 5], 100, .nc)
+  # p_mortYSQ_AC[rows, 5, ] is (age x cohort) x years since quit; the kernel wants it transposed.
+  list(survNS_ac = 1 - mNS, survCS_ac = 1 - mCS,
+       survYSQ_jt = array(unname(t(1 - p_mortYSQ_AC[rY, 5, ])), c(40, 100, .nc)))
 }
 
 prepare_mort_ap <- function(m_p_mortNS_AP, m_p_mortCS_AP, a_p_mortYSQ_AP, df_census_data) {
   m_popdist <- as.matrix(df_census_data)
   colnames(m_popdist) <- as.character(startbc:endbc)
-  dY <- array(0, dim(a_p_mortYSQ_AP))
-  for (j in 1:40) dY[, , j] <- a_p_mortYSQ_AP[, , j] - m_p_mortNS_AP
-  list(popdist = m_popdist, dCS = m_p_mortCS_AP - m_p_mortNS_AP, dYSQ = dY,
-       dYSQ_jt = aperm(dY, c(3, 1, 2)))  # years since quit x age x year, for the kernel
+  stopifnot(dim(a_p_mortYSQ_AP)[3] == 40)
+  # years since quit x age x year, for the kernel: a_p_mortYSQ_AP[, , j] - m_p_mortNS_AP
+  list(popdist = m_popdist, dCS = m_p_mortCS_AP - m_p_mortNS_AP,
+       dYSQ_jt = unname(aperm(a_p_mortYSQ_AP, c(3, 1, 2))) - rep(as.vector(m_p_mortNS_AP), each = 40))
+}
+
+# One sex's state inputs with the layouts the R recurrence (cohort_prevs(), sad_ap()) reads.
+r_layouts <- function(g) {
+  if (!is.null(g$mort$survYSQ_t)) return(g)
+  g$mort$survNS_t <- t(g$mort$survNS_ac)
+  g$mort$survCS_t <- t(g$mort$survCS_ac)
+  g$mort$survYSQ_t <- matrix(aperm(g$mort$survYSQ_jt, c(3, 1, 2)), .nc * 40, 100)
+  g$mort_ap$dYSQ <- aperm(g$mort_ap$dYSQ_jt, c(2, 3, 1))
+  g
 }
 
 get_state <- function(fipscode, data_dir) {
@@ -143,12 +163,28 @@ get_state <- function(fipscode, data_dir) {
     F = list(initAC = e$m_F.initAC, cessAC = e$m_F.cessAC, NS.LE = e$m_F.NS.LE, census = e$df_F.census_data,
              mort = prepare_mortality(e$m_p_F.mortNS_AC, e$m_p_F.mortCS_AC, e$a_p_F.mortYSQ_AC),
              mort_ap = prepare_mort_ap(e$m_p_F.mortNS_AP, e$m_p_F.mortCS_AP, e$a_p_F.mortYSQ_AP, e$df_F.census_data)))
-  for (g in c("M", "F")) {
-    s[[g]]$base <- run_cohorts(s[[g]]$initAC, s[[g]]$cessAC, s[[g]], full = TRUE)
+  cc <- as.character(startbc:endbc)
+  for (g in c("M", "F")) {  # the kernel's inputs: the birth cohorts, age x cohort
+    s[[g]]$initAC_cc <- s[[g]]$initAC[, cc]
+    s[[g]]$cessAC_cc <- s[[g]]$cessAC[, cc]
   }
   .cache$key <- key
   .cache$state <- s
   s
+}
+
+# The state's no-policy baseline for one sex (g = "M" or "F"), run on first use and kept with the
+# state: the full run for runstates(full = TRUE), and for full = FALSE the lean run (run_lean()),
+# which with the compiled kernel also keeps the compartments the policy runs restart from.
+state_base <- function(fipscode, data_dir, g, full) {
+  s <- get_state(fipscode, data_dir)
+  slot <- if (full) "base" else "base_lean"
+  b <- s[[g]][[slot]]
+  if (is.null(b)) {
+    b <- if (full) run_cohorts(s[[g]]$initAC, s[[g]]$cessAC, s[[g]], full = TRUE) else run_lean(s[[g]], NULL, NULL)
+    .cache$state[[g]][[slot]] <- b
+  }
+  b
 }
 
 
@@ -267,6 +303,7 @@ run_cohorts <- function(m_init_AC, m_cess_AC, g, full = TRUE) {
     m_SAD_AP <- k$SAD
     dimnames(m_SAD_AP) <- dimnames(g$mort_ap$popdist)
   } else {
+    g <- r_layouts(g)
     prev <- cohort_prevs(m_init_AC, m_cess_AC, g$mort)
     m_SAD_AP <- sad_ap(prev, g$mort_ap)
     if (!full) prev["a_FSprevAC"] <- prev["a_FSprevAP"] <- list(NULL)
@@ -274,31 +311,75 @@ run_cohorts <- function(m_init_AC, m_cess_AC, g, full = TRUE) {
   list(prev = prev, mort = mort_outcomes(m_SAD_AP, g$NS.LE, full))
 }
 
+# A state's age x cohort input under a policy effect (age x calendar year), as the original
+# multiplies them cell by cell.
+policy_AC <- function(m_AC, effect) {
+  m <- matrix(m_AC[.ac_lin] * effect[.ap_lin], 100, .nc)
+  colnames(m) <- as.character(startbc:endbc)
+  m
+}
+
+# The cohort model and mortality outcomes for one sex, keeping only what the TCP tool tables read:
+# prev holds m_popAP and m_smokersAP, mort the vectors and AC matrices of mort_outcomes(full = FALSE).
+# effI, effC: the policy effects, or NULL for the baseline. With the compiled kernel, `base` is the
+# baseline's own run_lean() result: its kept compartments let the kernel skip the calendar years
+# before the policy takes effect, which are the baseline's (see tcp_kernel()).
+run_lean <- function(g, effI, effC, base = NULL) {
+  if (!use_kernel() || (is.null(base$kernel) && !is.null(effI))) {
+    init <- if (is.null(effI)) g$initAC else policy_AC(g$initAC, effI)
+    cess <- if (is.null(effC)) g$cessAC else policy_AC(g$cessAC, effC)
+    r <- run_cohorts(init, cess, g, full = FALSE)
+    r$prev <- r$prev[c("m_popAP", "m_smokersAP")]
+    return(r)
+  }
+  if (!is.null(effI)) {
+    if (!is.double(effI)) storage.mode(effI) <- "double"
+    if (!is.double(effC)) storage.mode(effC) <- "double"
+  }
+  k <- .kernel$tcp_kernel(g$initAC_cc, g$cessAC_cc, effI, effC, g$mort$survNS_ac, g$mort$survCS_ac,
+                          g$mort$survYSQ_jt, v_stdbirths[1:.nc], g$mort_ap$popdist,
+                          g$mort_ap$dCS, g$mort_ap$dYSQ_jt, g$NS.LE, base$kernel, NULL)
+  m_popAP <- k$popAP
+  colnames(m_popAP) <- .ap_years
+  v_SADyear <- k$vSAD; v_YLLyear <- k$vYLL
+  names(v_SADyear) <- names(v_YLLyear) <- colnames(g$mort_ap$popdist)
+  m_SAD_AC <- k$SAD_AC; m_YLL_AC <- k$YLL_AC
+  dimnames(m_SAD_AC) <- dimnames(m_YLL_AC) <- .ac_dimnames
+  out <- list(prev = list(m_popAP = m_popAP, m_smokersAP = k$smkAP),
+              mort = list(df_SAD_AP = NULL, v_SADyear = v_SADyear, df_YLL_AP = NULL, v_YLLyear = v_YLLyear,
+                          m_SAD_AC = m_SAD_AC, m_YLL_AC = m_YLL_AC))
+  if (is.null(effI)) out$kernel <- k[c("popAP", "smkAP", "SAD", "NS", "CS", "F")]
+  out
+}
+
 
 #===============================================================================
 # Run one state under one set of policy effects
 #===============================================================================
 
-# full = FALSE returns df_mort.outputs and df_CSprevs.by.state as NULL and leaves the
-# former-smoker prevalence arrays out of the policy prevalence objects; the TCP tool outputs
-# (generate_TCPoutput) are unchanged.
+# full = FALSE returns df_mort.outputs and df_CSprevs.by.state as NULL, and prevalence objects
+# (policy and baseline) holding only m_popAP and m_smokersAP; the TCP tool outputs
+# (generate_TCPoutput, tcp_tables) are unchanged.
 runstates <- function(fipscode, m.initiation.effect, m.cessation.effect, data_dir = "data",
                       full = TRUE) {
   s <- get_state(fipscode, data_dir)
 
-  policy_AC <- function(m_AC, effect) {
-    m <- matrix(m_AC[.ac_lin] * effect[.ap_lin], 100, .nc)
-    colnames(m) <- as.character(startbc:endbc)
-    m
+  if (full) {
+    male <- run_cohorts(policy_AC(s$M$initAC, m.initiation.effect),
+                        policy_AC(s$M$cessAC, m.cessation.effect), s$M, full)
+    female <- run_cohorts(policy_AC(s$F$initAC, m.initiation.effect),
+                          policy_AC(s$F$cessAC, m.cessation.effect), s$F, full)
   }
-  male <- run_cohorts(policy_AC(s$M$initAC, m.initiation.effect),
-                      policy_AC(s$M$cessAC, m.cessation.effect), s$M, full)
-  female <- run_cohorts(policy_AC(s$F$initAC, m.initiation.effect),
-                        policy_AC(s$F$cessAC, m.cessation.effect), s$F, full)
+  base_M <- state_base(fipscode, data_dir, "M", full)
+  base_F <- state_base(fipscode, data_dir, "F", full)
+  if (!full) {
+    male <- run_lean(s$M, m.initiation.effect, m.cessation.effect, base_M)
+    female <- run_lean(s$F, m.initiation.effect, m.cessation.effect, base_F)
+  }
   l_M.policy.prev <- male$prev; l_M.policy.mort <- male$mort
   l_F.policy.prev <- female$prev; l_F.policy.mort <- female$mort
-  l_M.base.prev <- s$M$base$prev; l_F.base.prev <- s$F$base$prev
-  l_M.base.mort <- s$M$base$mort; l_F.base.mort <- s$F$base$mort
+  l_M.base.prev <- base_M$prev; l_F.base.prev <- base_F$prev
+  l_M.base.mort <- base_M$mort; l_F.base.mort <- base_F$mort
   df_M.census_data <- s$M$census; df_F.census_data <- s$F$census
 
   l_prev_out <- list(
@@ -526,45 +607,105 @@ generate_TCPoutput <- function(l_prev_out, fipscode, policyyear,
 # generate_TCPoutput() returns.
 tcp_tables <- function(l_prev_out, policyyear, memo, s_cohorts = seq(1970, 2030, by = 10)) {
   p <- l_prev_out
+  m <- tcp_memo(p, policyyear, memo, s_cohorts)
+  tcp_values(m, tcp_extract(p$male_prev_obj, p$male_mort_obj, m),
+             tcp_extract(p$female_prev_obj, p$female_mort_obj, m))
+}
+
+# tcp_tables() for one scenario of a state, run from its policy effects: the same tables as
+# tcp_tables(runstates(..., full = FALSE)$l_prev_out, ...). With the compiled kernel, the kernel
+# returns only the values the tables read (tcp_kernel(keep = ...)) instead of the full objects.
+tcp_tables_scenario <- function(fipscode, m.initiation.effect, m.cessation.effect, policyyear, memo,
+                                data_dir = "data", s_cohorts = seq(1970, 2030, by = 10)) {
+  base_M <- state_base(fipscode, data_dir, "M", FALSE)
+  base_F <- state_base(fipscode, data_dir, "F", FALSE)
+  if (!use_kernel() || is.null(base_M$kernel) || is.null(base_F$kernel)) {
+    out <- runstates(fipscode, m.initiation.effect, m.cessation.effect, data_dir = data_dir, full = FALSE)
+    return(tcp_tables(out$l_prev_out, policyyear, memo, s_cohorts))
+  }
+  s <- get_state(fipscode, data_dir)
+  m <- tcp_memo(list(male_base_prev_obj = base_M$prev, female_base_prev_obj = base_F$prev,
+                     male_base_mort_obj = base_M$mort, female_base_mort_obj = base_F$mort, endyear = endyear),
+                policyyear, memo, s_cohorts)
+  if (!is.double(m.initiation.effect)) storage.mode(m.initiation.effect) <- "double"
+  if (!is.double(m.cessation.effect)) storage.mode(m.cessation.effect) <- "double"
+  kernel_extract <- function(g, base) {
+    k <- .kernel$tcp_kernel(g$initAC_cc, g$cessAC_cc, m.initiation.effect, m.cessation.effect,
+                            g$mort$survNS_ac, g$mort$survCS_ac, g$mort$survYSQ_jt, v_stdbirths[1:.nc],
+                            g$mort_ap$popdist, g$mort_ap$dCS, g$mort_ap$dYSQ_jt, g$NS.LE, base$kernel, m$keep)
+    list(SAD_AC = k$SAD_AC, YLL_AC = k$YLL_AC, v_SADyear = k$vSAD, v_YLLyear = k$vYLL,
+         smk = k$smk, pop = k$pop, smk_grp = as.vector(k$smk_grp), pop_grp = as.vector(k$pop_grp))
+  }
+  tcp_values(m, kernel_extract(s$M, base_M), kernel_extract(s$F, base_F))
+}
+
+# The layout memo for one policy year (tcp_layout()), computed on first use.
+tcp_memo <- function(p, policyyear, memo, s_cohorts) {
   key <- as.character(policyyear)
   m <- memo[[key]]
   if (is.null(m)) {
     m <- tcp_layout(p, policyyear, s_cohorts)
     assign(key, m, envir = memo)
   }
+  m
+}
 
+# What tcp_values() reads from one sex's policy prevalence and mortality objects. smk_grp and
+# pop_grp are the age groups' yearly sums, one group after another.
+tcp_extract <- function(prev, mort, m) {
+  cs <- function(x, rows) colSums(x[rows, m$col_of, drop = FALSE])
+  list(SAD_AC = mort$m_SAD_AC[, m$coh_keep, drop = FALSE], YLL_AC = mort$m_YLL_AC[, m$coh_keep, drop = FALSE],
+       v_SADyear = mort$v_SADyear, v_YLLyear = mort$v_YLLyear,
+       smk = prev$m_smokersAP[m$cell], pop = prev$m_popAP[m$cell],
+       smk_grp = unlist(lapply(m$group_rows, function(rows) cs(prev$m_smokersAP, rows))),
+       pop_grp = unlist(lapply(m$group_rows, function(rows) cs(prev$m_popAP, rows))))
+}
+
+# The policy values of tcp_tables() from the male (M) and female (F) tcp_extract() values.
+tcp_values <- function(m, M, F) {
   # deaths and lyg: cumulative baseline - policy by age within each kept cohort, then by year
   cum_long <- function(b_AC, p_AC) {
-    d <- b_AC - p_AC[, m$coh_keep, drop = FALSE]
+    d <- b_AC - p_AC
     d[is.na(d)] <- 0
-    as.numeric(apply(d, 2, cumsum))[m$long_keep]
+    for (j in seq_len(ncol(d))) d[, j] <- cumsum(d[, j])
+    as.numeric(d)[m$long_keep]
   }
   cum_all <- function(b_v, p_v) cumsum(b_v - as.numeric(p_v)[m$all_ord])[m$all_keep]
   mort_values <- function(what, cols) {
-    v <- cbind(c(cum_long(m$base[[paste0("M_", what, "_AC")]], p$male_mort_obj[[paste0("m_", what, "_AC")]]),
-                 cum_all(m$base[[paste0("M_", what, "year")]], p$male_mort_obj[[paste0("v_", what, "year")]])),
-               c(cum_long(m$base[[paste0("F_", what, "_AC")]], p$female_mort_obj[[paste0("m_", what, "_AC")]]),
-                 cum_all(m$base[[paste0("F_", what, "year")]], p$female_mort_obj[[paste0("v_", what, "year")]])))
+    v <- cbind(c(cum_long(m$base[[paste0("M_", what, "_AC")]], M[[paste0(what, "_AC")]]),
+                 cum_all(m$base[[paste0("M_", what, "year")]], M[[paste0("v_", what, "year")]])),
+               c(cum_long(m$base[[paste0("F_", what, "_AC")]], F[[paste0(what, "_AC")]]),
+                 cum_all(m$base[[paste0("F_", what, "year")]], F[[paste0("v_", what, "year")]])))
     colnames(v) <- cols
     v
   }
 
   # results: policy prevalence for the cohort rows and the age-group rows
-  mp <- p$male_prev_obj; fp <- p$female_prev_obj
-  Ms <- mp$m_smokersAP[m$cell]; Mp <- mp$m_popAP[m$cell]
-  Fs <- fp$m_smokersAP[m$cell]; Fp <- fp$m_popAP[m$cell]
-  safe_rate <- function(n, d) ifelse(d > 0, n / d, 0)
-  cs <- function(x, rows) colSums(x[rows, m$col_of, drop = FALSE])
-  grp <- lapply(m$group_rows, function(rows) {
-    Ms_p <- cs(mp$m_smokersAP, rows); Mp_p <- cs(mp$m_popAP, rows)
-    Fs_p <- cs(fp$m_smokersAP, rows); Fp_p <- cs(fp$m_popAP, rows)
-    cbind(safe_rate(Ms_p, Mp_p), safe_rate(Fs_p, Fp_p), safe_rate(Ms_p + Fs_p, Mp_p + Fp_p))
-  })
-  pol <- rbind(cbind(Ms / Mp, Fs / Fp, (Ms + Fs) / (Mp + Fp)),
-               do.call(rbind, grp)[m$group_ord, , drop = FALSE])[m$results_ord, , drop = FALSE]
-  res <- cbind(m$base$results[, 1], m$base$results[, 2], pol[, 1], pol[, 2], m$base$results[, 3], pol[, 3])
-  colnames(res) <- c("males_baseline", "females_baseline", "males_policy", "females_policy",
-                     "both_baseline", "both_policy")
+  Ms <- M$smk; Mp <- M$pop
+  Fs <- F$smk; Fp <- F$pop
+  # The values of ifelse(d > 0, n / d, 0), without its names (the table's row names are the
+  # baseline's, below).
+  safe_rate <- function(n, d) {
+    r <- n / d
+    ok <- d > 0
+    r[which(!ok)] <- 0
+    r[which(is.na(ok))] <- NA
+    r
+  }
+  # A policy column: the cohort cells, then the age groups (one after another, as tcp_layout()
+  # binds them), in the table's row order.
+  pol <- function(cells, groups) c(cells, groups[m$group_ord])[m$results_ord]
+  Ms_p <- M$smk_grp; Mp_p <- M$pop_grp
+  Fs_p <- F$smk_grp; Fp_p <- F$pop_grp
+  # As cbind(<baseline columns>, <policy columns>): the row names are the baseline columns' names.
+  b <- m$base$results
+  stopifnot(!is.null(rownames(b)))
+  n <- nrow(b)
+  bv <- as.vector(b)
+  res <- matrix(c(bv[1:n], bv[n + 1:n], pol(Ms / Mp, safe_rate(Ms_p, Mp_p)), pol(Fs / Fp, safe_rate(Fs_p, Fp_p)),
+                  bv[2 * n + 1:n], pol((Ms + Fs) / (Mp + Fp), safe_rate(Ms_p + Fs_p, Mp_p + Fp_p))), n, 6)
+  dimnames(res) <- list(rownames(b), c("males_baseline", "females_baseline", "males_policy", "females_policy",
+                                       "both_baseline", "both_policy"))
 
   list(deaths = list(labels = m$labels$deaths, values = mort_values("SAD", c("deaths_avoided_males", "deaths_avoided_females"))),
        lyg = list(labels = m$labels$lyg, values = mort_values("YLL", c("cLYG_males", "cLYG_females"))),
@@ -633,9 +774,15 @@ tcp_layout <- function(p, policyyear, s_cohorts) {
   base$results <- rbind(cbind(Ms / Mp, Fs / Fp, (Ms + Fs) / (Mp + Fp)),
                         do.call(rbind, grp)[group_ord, , drop = FALSE])[results_ord, , drop = FALSE]
 
+  # The same cells as integer positions, for tcp_kernel(keep = ...).
+  group_lo <- vapply(group_rows, min, numeric(1)); group_hi <- vapply(group_rows, max, numeric(1))
+  stopifnot(all(lengths(group_rows) == group_hi - group_lo + 1))
+  keep <- list(cell = as.integer(cell), col = as.integer(col_of), grp_lo = as.integer(group_lo),
+               grp_hi = as.integer(group_hi), coh = match(coh_keep, colnames(p$male_base_mort_obj$m_SAD_AC)))
+
   list(coh_keep = coh_keep, long_keep = long_keep, all_ord = all_ord, all_keep = all_keep,
        col_of = col_of, cell = cell, group_rows = group_rows, group_ord = group_ord,
-       results_ord = results_ord, base = base,
+       results_ord = results_ord, base = base, keep = keep,
        labels = list(deaths = mort_labels, lyg = mort_labels, results = res_labels))
 }
 
@@ -676,3 +823,11 @@ tax_effectCalculation <- function(initprice, tax,
   list(m.initiation.effect = m.initiation.effect,
        m.cessation.effect  = m.cessation.effect)
 }
+
+
+# Byte-compile this file's functions now (R would otherwise compile each on first use), so forked
+# workers inherit them compiled instead of each compiling them again.
+for (.f in c(lsf.str(environment(), all.names = TRUE))) {
+  assign(.f, compiler::cmpfun(get(.f, envir = environment(), inherits = FALSE)), envir = environment())
+}
+rm(.f)

@@ -108,12 +108,19 @@ us_results_table <- function(s, labels) {
   for (cl in c("males_baseline", "females_baseline", "males_policy", "females_policy", "both_baseline", "both_policy")) {
     out[[cl]][is.na(out[[cl]])] <- 0
   }
-  cohort_num <- suppressWarnings(as.numeric(ifelse(grepl("^[0-9]+$", out$cohort), out$cohort, NA)))
-  age_num <- suppressWarnings(as.numeric(ifelse(grepl("^[0-9]+$", out$age), out$age, NA)))
-  age_group <- unname(us_age_group_sort[out$age]); age_group[is.na(age_group)] <- 999
-  o <- order(out$policy_year, is.na(cohort_num), ifelse(is.na(cohort_num), 999999, cohort_num),
-             is.na(age_num), age_group, ifelse(is.na(age_num), 999999, age_num), out$year, method = "radix")
-  out <- out[o, ]
+  out <- out[us_results_order(out), ]
   rownames(out) <- NULL
   out
+}
+
+# Row order of the US results file (as update_us_results.py sorts it) for the rows of `labels`
+# (year, age, cohort, policy_year).
+us_results_order <- function(labels) {
+  cohort <- as.character(labels$cohort)
+  age <- as.character(labels$age)
+  cohort_num <- suppressWarnings(as.numeric(ifelse(grepl("^[0-9]+$", cohort), cohort, NA)))
+  age_num <- suppressWarnings(as.numeric(ifelse(grepl("^[0-9]+$", age), age, NA)))
+  age_group <- unname(us_age_group_sort[age]); age_group[is.na(age_group)] <- 999
+  order(labels$policy_year, is.na(cohort_num), ifelse(is.na(cohort_num), 999999, cohort_num),
+        is.na(age_num), age_group, ifelse(is.na(age_num), 999999, age_num), labels$year, method = "radix")
 }

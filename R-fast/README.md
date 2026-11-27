@@ -2,7 +2,7 @@
 
 A fast reimplementation of the cigarette-tax analysis in `R/`. It produces the same outputs from the same inputs:
 
-- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro this takes about 25 s, or 15 s when every scenario is already cached. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
+- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro, writing the packed TCP tool data takes about 14 s, of which the model itself (843 scenarios × 7 policy years) takes about 9 s; writing the 98,280 per-tag CSVs as well takes longer. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
 - **`run_tax_figures.R`** runs the no-policy baseline and the +$1 to +$5 tax runs, then draws the tax figures from `R/04_visualization_policy_specific.R` for the US and every state, as SVGs with an `index.html` page showing them all. Each state's prevalence figures also show the US in grey. This takes about 20 s.
   - The US is all states together, each with its own tax increase. Deaths and life-years are summed over states, and prevalence is weighted by each state's census population.
 
@@ -23,8 +23,29 @@ Only the tax policy is covered. Smoke-free air laws, tobacco control spending, w
 Run from the repository root:
 
 ```bash
-Rscript R-fast/run_tax_grid.R      # TCP tool files -> grid.final_dir
+Rscript R-fast/run_tax_grid.R      # TCP tool files -> grid.final_dir and/or grid.coef_dir
 Rscript R-fast/run_tax_figures.R   # .rds lists, SVG figures and index.html -> figures.out_dir
+```
+
+`grid.final_dir` gets the per-tag CSVs the TCP tool has used so far (98,280 files, 5.7 GB). `grid.coef_dir`
+gets the same results packed for the TCP tool: one file per policy year holding every state and tag,
+plus one with the baselines and the US population weights, 9 files and about 4 MB in all. The tool
+decodes them in the browser and builds the US from the states (tcp-tool
+`docs/data/policy-coefficients.md`); 99.99% of values match the CSVs to 4 significant figures and none
+is off by more than 0.1%. `lib/coefficients.R` describes the format. Either can be set alone;
+`--final-dir=` on the command line skips the CSVs:
+
+```bash
+Rscript R-fast/run_tax_grid.R --final-dir= --coef-dir=/path/to/taxes/2.0.4-packed   # ~14 s, ~10 s cached
+```
+
+`tools/pack_csv_tree.R` packs any policy's existing CSV tree (taxes, air laws, T21, expenditure,
+health warnings, nicotine) the same way, from seconds to about 2 minutes (air laws reads 8 GB).
+Taxes leaves the US to the browser (`--us=derived`, with `inputs.population_csv`); the others store it:
+
+```bash
+Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/taxes/2.0.4 --out=/path/to/taxes/2.0.4-packed --us=derived
+Rscript R-fast/tools/pack_csv_tree.R --src=/path/to/airlaws/2.0.1 --out=/path/to/airlaws/2.0.1-packed
 ```
 
 ## Files
@@ -36,12 +57,14 @@ Rscript R-fast/run_tax_figures.R   # .rds lists, SVG figures and index.html -> f
 | `lib/tcp_fast.R` | The model: same functions as `R/02_model_functions.R`, fast |
 | `lib/cohort_kernel.cpp` | Compiled cohort model and smoking-attributable-death sum |
 | `lib/us_results.R` | US results: population-weighted average of the state results |
+| `lib/coefficients.R` | Packs policy results for the TCP tool (`grid.coef_dir`, `tools/pack_csv_tree.R`) |
 | `lib/config.R` | Reads `config.yml` and command-line overrides |
 | `lib/gallery.R` | `index.html`: every figure on one page, by state |
 | `lib/packages.R` | Installs missing R packages from CRAN on first run |
 | `config.example.yml` | Template listing every setting |
 | `tools/check_equivalence.R` | Test: fast functions give `identical()` results to `R/02_model_functions.R` |
 | `tools/compare_trees.R` | Test: compares two output trees file by file and cell by cell |
+| `tools/pack_csv_tree.R` | Packs an existing policy CSV tree for the TCP tool |
 
 The tax figure functions live in `R/tax_plots.R`. Both `R/04_visualization_policy_specific.R` and `run_tax_figures.R` load that file, so the figures are defined in one place.
 
