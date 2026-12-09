@@ -3,8 +3,12 @@
 # a command-line flag of the same name, "_" written as "-" (e.g. --final-dir=/tmp/out --cache=off).
 
 inputs:
-  data_dir: /path/to/01_input_data/data        # folder holding state_inputs/
-  prices: /path/to/cigarette_prices_by_state_2025.csv
+  # The model inputs and prices default to the files in this repo's data/ folder:
+  # model_inputs: ../data/model_inputs/state_inputs.rds   # or a folder holding state_inputs/ (.RData)
+  # prices: ../data/taxes/cigarette_prices_by_state_2025.csv
+  # The original .RData inputs (folder holding state_inputs/), only for tools/pack_model_inputs.R
+  # and tools/check_equivalence.R:
+  # data_dir: /path/to/01_input_data/data
   # Standardized model population, for the US results files (leave out to skip US results).
   population_csv: /path/to/tax_out_list_standardized_population.csv
 
@@ -18,9 +22,12 @@ grid:
   policy_years: [2026, 2027, 2028, 2029, 2030, 2035, 2040]
   ppp_targets: [8, 8.5, 9, 9.5, 10, 10.5, 11, 11.5, 12, 12.5, 13, 13.5, 14, 14.5, 15]
   added_taxes: [0, 1, 1.5, 2, 2.5, 3]
-  workers: 8               # parallel processes; 8 is fastest on a 12-core M3 Pro
+  workers: 10              # parallel processes (default: cores - 2); 12 is only ~0.1 s faster on a 12-core M3 Pro
   link: symlink            # duplicate files: symlink, hard (hard links) or off (copies)
-  cache: on                # reuse results of unchanged scenarios from earlier runs
+  cache: off               # on: reuse model results when inputs and model code are unchanged (~0.5 GB, saves ~5 s)
+  coef_target: compact     # packed files: compact (4 significant figures and every displayed digit, ~3.0 MB, fastest) or display (what the website shows, ~2.2 MB, ~2.5 s slower)
+  interp: on               # packed-only runs: model at a few tax levels per state, the rest interpolated
+  # interp_levels: 4       # default 4 for compact (within 0.0006%), 3 for display (within 0.026%)
   kernel: on               # compiled C++ kernel (off: pure R, same results, slower)
 
 # run_tax_figures.R: baseline and +$1..+$5 tax runs with full outputs, and the R/04 tax figures.

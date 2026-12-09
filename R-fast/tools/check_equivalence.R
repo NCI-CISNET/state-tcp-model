@@ -16,7 +16,9 @@ suppressMessages({ library(dplyr); library(readr) })
 source(file.path(fast_dir, "lib", "config.R"))
 settings <- read_settings(file.path(fast_dir, "config.yml"))
 data_dir <- normalizePath(settings$get("inputs", "data_dir", type = "path", required = TRUE))
-prices <- read.csv(settings$get("inputs", "prices", type = "path", required = TRUE), stringsAsFactors = FALSE)
+prices <- read.csv(settings$get("inputs", "prices", type = "path",
+                                 default = file.path(repo, "data", "taxes", "cigarette_prices_by_state_2025.csv")),
+                   stringsAsFactors = FALSE)
 # Test-specific options: command line only, so the grid's states and policy years are not used.
 args <- commandArgs(trailingOnly = TRUE)
 opt <- function(name, default) {
@@ -43,6 +45,10 @@ if (has_kernel) {
 
 strip_output <- function(l) {
   for (k in c("male_prev_obj", "female_prev_obj", "male_base_prev_obj", "female_base_prev_obj")) l[[k]]$m_output <- NULL
+  # the fast mortality objects also hold the age-group sums for the TCP tool tables
+  for (k in c("male_mort_obj", "female_mort_obj", "male_base_mort_obj", "female_base_mort_obj")) {
+    l[[k]]$m_SADgrp <- NULL; l[[k]]$m_YLLgrp <- NULL
+  }
   l
 }
 check <- function(label, a, b) {
@@ -50,6 +56,23 @@ check <- function(label, a, b) {
   cat(sprintf("  %-36s %s\n", label, if (ok) "identical" else "DIFFERENT"))
   if (!ok) print(all.equal(a, b))
   ok
+}
+
+# deaths / lyg: the fast tables add an age column and give the ALL rows by age group (age at
+# death) instead of one 0-99 total. Cohort rows must match the original exactly; the original's
+# ALL total must equal 12-17 + 18-99 (ages 0-11 have no smoking-attributable deaths), to rounding.
+check_mort <- function(label, a, b) {
+  rownames(a) <- NULL
+  vc <- setdiff(names(a), c("year", "cohort", "policy_year"))
+  bc <- b[b$cohort != "ALL", setdiff(names(b), "age")]; rownames(bc) <- NULL
+  ok1 <- check(paste(label, "(cohorts)"), a[a$cohort != "ALL", ], bc)
+  ao <- a[a$cohort == "ALL", ]
+  g <- function(age) b[b$cohort == "ALL" & b$age == age, ]
+  s <- g("12-17"); s18 <- g("18-99")
+  ok2 <- identical(ao$year, s$year) && identical(ao$year, s18$year)
+  for (v in vc) ok2 <- ok2 && isTRUE(all.equal(ao[[v]], s[[v]] + s18[[v]], tolerance = 1e-10))
+  cat(sprintf("  %-36s %s\n", paste(label, "(ALL = 12-17 + 18-99)"), if (ok2) "equal to 1e-10" else "DIFFERENT"))
+  ok1 && ok2
 }
 
 prices$State <- toupper(trimws(prices$State))
@@ -89,13 +112,16 @@ for (st in states) {
         for (k in c("deaths", "lyg", "results")) {
           a <- g_o[[k]]; b <- g_f[[k]]
           rownames(a) <- rownames(b) <- NULL
-          all_ok <- check(paste(cfg$name, "TCP", k), a, b) && all_ok
+          all_ok <- (if (k == "results") check(paste(cfg$name, "TCP", k), a, b)
+                     else check_mort(paste(cfg$name, "TCP", k), a, b)) && all_ok
         }
         if (!cfg$full) {
           tt <- fast$tcp_tables(r_f$l_prev_out, py, memo)
           for (k in c("deaths", "lyg", "results")) {
             a <- g_o[[k]]; rownames(a) <- NULL
-            all_ok <- check(paste(cfg$name, "tcp_tables", k), a, fast$tcp_table_df(tt[[k]])) && all_ok
+            b <- fast$tcp_table_df(tt[[k]])
+            all_ok <- (if (k == "results") check(paste(cfg$name, "tcp_tables", k), a, b)
+                       else check_mort(paste(cfg$name, "tcp_tables", k), a, b)) && all_ok
           }
         }
       }

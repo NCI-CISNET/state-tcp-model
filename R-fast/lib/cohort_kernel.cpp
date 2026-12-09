@@ -13,6 +13,7 @@
 #endif
 #include <Rcpp.h>
 #include <algorithm>
+#include <cmath>
 #include <vector>
 using namespace Rcpp;
 
@@ -307,9 +308,9 @@ List tcp_kernel(NumericMatrix iAC, NumericMatrix cAC, SEXP effI, SEXP effC,
       ap_to_ac_col(YLL.data(), nc, c, &YLL_AC[(R_xlen_t)c * na]);
     }
     List out = List::create(_["popAP"] = popAP, _["smkAP"] = smkAP, _["vSAD"] = vSAD, _["vYLL"] = vYLL,
-                            _["SAD_AC"] = SAD_AC, _["YLL_AC"] = YLL_AC);
+                            _["SAD_AC"] = SAD_AC, _["YLL_AC"] = YLL_AC, _["SAD"] = SAD);
     if (!has_base) {
-      out["SAD"] = SAD; out["NS"] = NSo; out["CS"] = CSo; out["F"] = Fo;
+      out["NS"] = NSo; out["CS"] = CSo; out["F"] = Fo;
     }
     return out;
   }
@@ -347,6 +348,113 @@ List tcp_kernel(NumericMatrix iAC, NumericMatrix cAC, SEXP effI, SEXP effC,
       smk_grp(i, g) = (double)s1; pop_grp(i, g) = (double)s2;
     }
   }
+  // Smoking-attributable deaths and years of life lost by age group (age at death), every calendar
+  // year: colSums(SAD[lo:hi, ]) and colSums(YLL[lo:hi, ]), one column per group.
+  NumericMatrix sad_grp(nc, lo.size()), yll_grp(nc, lo.size());
+  for (int g = 0; g < lo.size(); g++) {
+    for (int t = 0; t < nc; t++) {
+      const size_t c0 = (size_t)t * na;
+      long double s1 = 0.0, s2 = 0.0;
+      for (int r = lo[g] - 1; r < hi[g]; r++) { s1 += buf_sad[c0 + r]; s2 += buf_yll[c0 + r]; }
+      sad_grp(t, g) = (double)s1; yll_grp(t, g) = (double)s2;
+    }
+  }
   return List::create(_["smk"] = smk, _["pop"] = pop, _["smk_grp"] = smk_grp, _["pop_grp"] = pop_grp,
-                      _["vSAD"] = vSAD, _["vYLL"] = vYLL, _["SAD_AC"] = SAD_AC, _["YLL_AC"] = YLL_AC);
+                      _["vSAD"] = vSAD, _["vYLL"] = vYLL, _["SAD_AC"] = SAD_AC, _["YLL_AC"] = YLL_AC,
+                      _["sad_grp"] = sad_grp, _["yll_grp"] = yll_grp);
+}
+
+// mi_decode() of one state (lib/model_inputs.R), with the same double operations: the payload's
+// integers (both sexes, arrays in mi_parts order: NS, CS (age x all cohorts), init, cess, LE,
+// census (age x cohorts from 1908)), delta-coded along cohort then age; undone with exact integer
+// sums, then exp(q * step) (q == zero: 0). NS and CS are NA outside `defined`. YSQ = NS + sh *
+// (CS - NS) per years since quit, sh the share integers (undelta-ed down each age column unless
+// ysq_raw) times step.
+static NumericVector undelta(const int *v, int na, int ncol, bool cohort) {
+  NumericVector d(na * ncol);
+  for (int k = 0; k < na * ncol; k++) d[k] = v[k];
+  if (cohort) for (int a = 0; a < na; a++) for (int c = 1; c < ncol; c++) d[a + c * na] += d[a + (c - 1) * na];
+  for (int c = 0; c < ncol; c++) for (int a = 1; a < na; a++) d[a + c * na] += d[a - 1 + c * na];
+  return d;
+}
+static NumericMatrix dlog(const NumericVector &q, int na, int ncol, double step, double zero) {
+  NumericMatrix x(na, ncol);
+  for (R_xlen_t k = 0; k < q.size(); k++) x[k] = q[k] == zero ? 0.0 : std::exp(q[k] * step);
+  return x;
+}
+// [[Rcpp::export]]
+List mi_decode_cpp(IntegerVector ints, List ysq, double step, bool ysq_raw, LogicalVector defined,
+                   int na, int ng, int nc, int nysq, double zero) {
+  const R_xlen_t plane = (R_xlen_t)na * ng, part = (R_xlen_t)na * nc;
+  if (ints.size() != 2 * (2 * plane + 4 * part) || defined.size() != plane) stop("mi_decode_cpp: unexpected sizes");
+  List out(2);
+  const char *sexes[2] = {"M", "F"};
+  const int *p = INTEGER(ints);
+  for (int g = 0; g < 2; g++) {
+    NumericMatrix NS = dlog(undelta(p, na, ng, true), na, ng, step, zero); p += plane;
+    NumericMatrix CS = dlog(undelta(p, na, ng, true), na, ng, step, zero); p += plane;
+    for (R_xlen_t k = 0; k < plane; k++) if (!defined[k]) { NS[k] = NA_REAL; CS[k] = NA_REAL; }
+    NumericMatrix m[4];
+    for (int i = 0; i < 4; i++) { m[i] = dlog(undelta(p, na, nc, true), na, nc, step, zero); p += part; }
+    IntegerVector y = ysq[sexes[g]];
+    if (y.size() != plane * nysq) stop("mi_decode_cpp: YSQ has the wrong length");
+    NumericVector sh = ysq_raw ? NumericVector(y.begin(), y.end()) : undelta(INTEGER(y), na, ng * nysq, false);
+    NumericVector Y(plane * nysq);
+    std::vector<double> diff(plane);
+    for (R_xlen_t c = 0; c < plane; c++) diff[c] = CS[c] - NS[c];
+    for (R_xlen_t j = 0, k = 0; j < nysq; j++) {
+      for (R_xlen_t c = 0; c < plane; c++, k++) {
+        double s = sh[k] * step;
+        Y[k] = NS[c] + s * diff[c];
+      }
+    }
+    Y.attr("dim") = IntegerVector::create(na, ng, nysq);
+    out[g] = List::create(_["NS"] = NS, _["CS"] = CS, _["YSQ"] = Y, _["init"] = m[0], _["cess"] = m[1],
+                          _["LE"] = m[2], _["census"] = m[3]);
+  }
+  out.names() = CharacterVector::create("M", "F");
+  return out;
+}
+
+// Little-endian int16 bytes -> integers (readBin(size = 2) is ~10x slower), split into the n
+// first and the rest.
+// [[Rcpp::export]]
+List mi_int16_cpp(RawVector r, int n) {
+  R_xlen_t m = r.size() / 2;
+  if (m < n) stop("mi_int16_cpp: too few bytes");
+  IntegerVector a(n), b(m - n);
+  for (R_xlen_t i = 0; i < m; i++) {
+    int v = (int16_t)((uint16_t)r[2 * i] | ((uint16_t)r[2 * i + 1] << 8));
+    if (i < n) a[i] = v; else b[i - n] = v;
+  }
+  return List::create(_["M"] = a, _["F"] = b);
+}
+
+// The former-smoker arrays get_state() builds from a decoded grid YSQ (age x all cohorts x years
+// since quit) and NS (age x all cohorts), as state_from_packed() and prepare_mort_ap() compute
+// them in R: survYSQ_jt[j, a, c] = 1 - YSQ[a, ac_cols[c], j] and dYSQ_jt[j, a, y] =
+// YSQ[ap_lin[a, y], j] - NS[ap_lin[a, y]] (ac_cols, ap_lin 1-based, as in model_inputs.R).
+// [[Rcpp::export]]
+List mi_ysq_shapes_cpp(NumericVector YSQ, NumericVector NS, IntegerVector ac_cols, IntegerVector ap_lin,
+                       int na, int ng, int nysq) {
+  const R_xlen_t plane = (R_xlen_t)na * ng;
+  const int nc = ac_cols.size();
+  if (YSQ.size() != plane * nysq || NS.size() != plane || ap_lin.size() != (R_xlen_t)na * nc) stop("mi_ysq_shapes_cpp: unexpected sizes");
+  NumericVector surv((R_xlen_t)nysq * na * nc), dY((R_xlen_t)nysq * na * nc);
+  for (int c = 0; c < nc; c++) {
+    for (int a = 0; a < na; a++) {
+      R_xlen_t src_ac = a + (R_xlen_t)(ac_cols[c] - 1) * na;
+      R_xlen_t src_ap = ap_lin[a + (R_xlen_t)c * na] - 1;
+      R_xlen_t dst = (R_xlen_t)nysq * (a + (R_xlen_t)na * c);
+      double ns = NS[src_ap];
+      for (int j = 0; j < nysq; j++) {
+        surv[dst + j] = 1 - YSQ[src_ac + plane * j];
+        dY[dst + j] = YSQ[src_ap + plane * j] - ns;
+      }
+    }
+  }
+  IntegerVector dim = IntegerVector::create(nysq, na, nc);
+  surv.attr("dim") = dim;
+  dY.attr("dim") = clone(dim);
+  return List::create(_["survYSQ_jt"] = surv, _["dYSQ_jt"] = dY);
 }

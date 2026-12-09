@@ -14,14 +14,16 @@
 #          [--areas=AK,CA] [--groups=2026,2040] [--population-csv=<file>] [--max-year=2100]
 #          [--workers=8] [--target=csv|display] [--coef-hit-rate=0.995] [--coef-max-rel=0.005]
 #          [--coef-rel-tol=5e-5] [--coef-series-floor=5e-5] [--coef-family-floor=1e-5] [--coef-zero-floor=1e-4]
-#          [--coef-strict=1e-3] [--split-bytes=3e6]
-#   --split-bytes: one file per area instead of one per group when the group's file would be larger.
+#          [--coef-strict=1e-3]
+#          [--coef-correct-px=0.0025] [--group-column=policy_year]
 #   --target=display packs to what the app shows (pack_display_opts()) instead of the CSVs' printed
 #   digits (csv, the default); the floors override its defaults.
+#   --coef-correct-px: display target, deaths / lyg corrected to the tool's displayed digits with
+#   lines within px / 2 of their height (0: patches instead).
 #   --population-csv defaults to inputs.population_csv in R-fast/config.yml.
 fast_dir <- dirname(dirname(normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1]))))
 source(file.path(fast_dir, "lib", "packages.R"))
-use_packages(c("vroom", "yaml", "jsonlite"))
+use_packages(c("vroom", "yaml", "jsonlite", "matrixStats"))
 suppressMessages(library(parallel))
 source(file.path(fast_dir, "lib", "config.R"))
 source(file.path(fast_dir, "lib", "us_results.R"))
@@ -42,10 +44,10 @@ opts$hit_rate <- settings$get("pack", "coef_hit_rate", type = "nums", default = 
 opts$max_rel <- settings$get("pack", "coef_max_rel", type = "nums", default = opts$max_rel)
 opts$rel_tol <- settings$get("pack", "coef_rel_tol", type = "nums", default = opts$rel_tol)
 opts$series_floor <- settings$get("pack", "coef_series_floor", type = "nums", default = opts$series_floor)
-opts$split_bytes <- settings$get("pack", "split_bytes", type = "nums", default = opts$split_bytes)
 opts$strict <- settings$get("pack", "coef_strict", type = "nums", default = opts$strict)
 opts$family_floor <- settings$get("pack", "coef_family_floor", type = "nums", default = opts$family_floor)
 opts$zero_floor <- settings$get("pack", "coef_zero_floor", type = "nums", default = opts$zero_floor)
+opts$correct_px <- settings$get("pack", "coef_correct_px", type = "nums", default = opts$correct_px)
 
 subdirs <- function(d) list.dirs(d, full.names = FALSE, recursive = FALSE)
 all_areas <- sort(grep("^[A-Z]{2}$", subdirs(src), value = TRUE), method = "radix")
@@ -54,8 +56,12 @@ pack_areas <- if (us_mode == "stored") areas else setdiff(areas, "US")
 first <- file.path(src, pack_areas[1])
 group_dirs <- grep("^[0-9]{4}$", subdirs(first), value = TRUE)
 groups_in_path <- length(group_dirs) > 0
-groups <- if (groups_in_path) settings$get("pack", "groups", type = "chrs", default = group_dirs) else "all"
+# --group-column=policy_year: groups are the values of a key column (one file per policy year with
+# every area, as for taxes), when the tree has no group folders.
+group_column <- settings$get("pack", "group_column", default = NA)
+if (groups_in_path) group_column <- NA
 group_dir <- function(area, g) if (groups_in_path) file.path(src, area, g) else file.path(src, area)
+groups <- if (groups_in_path) settings$get("pack", "groups", type = "chrs", default = group_dirs) else "all"
 table_names <- sort(subdirs(group_dir(pack_areas[1], groups[1])), method = "radix")
 prefixes <- lapply(setNames(nm = table_names), function(t) {
   p <- unique(sub("_.*$", "", list.files(file.path(group_dir(pack_areas[1], groups[1]), t), "\\.csv$")))
@@ -75,6 +81,19 @@ read_table <- function(path) {
   u <- matrix(u, nrow(d), length(vals), dimnames = list(NULL, vals))
   list(labels = d[keys], values = m, ulp = u)
 }
+if (!is.na(group_column)) {
+  t1 <- table_names[1]
+  f1 <- list.files(file.path(group_dir(pack_areas[1], "all"), t1), "\\.csv$", full.names = TRUE)[1]
+  g1 <- read_table(f1)$labels[[group_column]]
+  if (is.null(g1)) stop("--group-column: ", t1, " has no column ", group_column)
+  groups <- sort(unique(g1), method = "radix")
+}
+# One group's rows of a table read from a CSV (all rows without --group-column).
+group_rows <- function(x, g) {
+  if (is.na(group_column)) return(x)
+  k <- x$labels[[group_column]] == g
+  list(labels = x$labels[k, , drop = FALSE], values = x$values[k, , drop = FALSE], ulp = x$ulp[k, , drop = FALSE])
+}
 
 pack_one_area <- function(area) {
   tables <- list()
@@ -90,8 +109,9 @@ pack_one_area <- function(area) {
     reps <- tg[match(job_sig, sig)]
     tags[[t]] <- tg
     tag_job[[t]] <- match(sig, job_sig) - 1L
+    whole <- if (!is.na(group_column)) lapply(reps, function(tag) read_table(csv_path(area, "all", t, tag)))
     for (g in groups) {
-      d <- lapply(reps, function(tag) read_table(csv_path(area, g, t, tag)))
+      d <- if (is.null(whole)) lapply(reps, function(tag) read_table(csv_path(area, g, t, tag))) else lapply(whole, group_rows, g)
       for (x in d[-1]) if (!identical(x$labels, d[[1]]$labels)) stop(area, " ", g, " ", t, ": tags have different rows")
       tables[[g]][[t]] <- list(labels = d[[1]]$labels, values = lapply(d, `[[`, "values"), ulp = lapply(d, `[[`, "ulp"))
     }
@@ -135,7 +155,7 @@ if (us_mode == "derived") {
   }))
 }
 
-stats <- pack_write(out, res, prefixes, us, groups_in_path, opts,
+stats <- pack_write(out, res, prefixes, us, groups_in_path, opts, group_column = if (!is.na(group_column)) group_column,
                     source = paste("tcp-model-code R-fast/tools/pack_csv_tree.R", src))
 for (t in names(stats)) {
   s <- stats[[t]]

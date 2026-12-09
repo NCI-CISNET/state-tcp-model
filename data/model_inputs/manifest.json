@@ -1,0 +1,341 @@
+{
+  "format": "tcp-model-inputs",
+  "version": 2,
+  "file": "state_inputs.rds",
+  "created": "2026-11-27T14:15:09-0500",
+  "packer": "tcp-model-code R-fast/tools/pack_model_inputs.R",
+  "step": 0.0001,
+  "states": 51,
+  "bytes": 4977582,
+  "sourceBytes": 931070293,
+  "stateBytes": {
+    "min": 31252,
+    "max": 37544,
+    "note": "each state's payload without YSQ"
+  },
+  "ysqBytes": {
+    "M": 2028180,
+    "F": 1176000
+  },
+  "roundTrip": {
+    "maxRelativeError": {
+      "NS": 5e-05,
+      "CS": 5e-05,
+      "init": 5e-05,
+      "cess": 5e-05,
+      "LE": 5e-05,
+      "census": 5e-05,
+      "YSQ": 0.0001294,
+      "YSQ_excess": 0.002868
+    },
+    "note": "YSQ_excess: error of former smoker mortality as a share of the current smoker excess (CS - NS)"
+  },
+  "sources": {
+    "AL": {
+      "state_inputs/mort_rates/p.mort_01.RData": "7f6942e711f8b32cdd38f3161b6ff422",
+      "state_inputs/smk_01.RData": "480b54e82d0f7b8df2a1ca8de0164c9b",
+      "state_inputs/pop_01.RData": "7810acd2373a06df1775c97f62ac6fd1",
+      "state_inputs/le_01.RData": "3405d727f86f63e11ba3711eb72e51d5"
+    },
+    "AK": {
+      "state_inputs/mort_rates/p.mort_02.RData": "c59d97ed60cd4c170564b541a624d149",
+      "state_inputs/smk_02.RData": "7ea438425ff3feca1d9723131da55a63",
+      "state_inputs/pop_02.RData": "81aef8176bc4115ead09e6613b988fb4",
+      "state_inputs/le_02.RData": "a99eb8ee3a071508394c43c71838a843"
+    },
+    "AZ": {
+      "state_inputs/mort_rates/p.mort_04.RData": "b680c789f74e880a21dd8140b40a7bc5",
+      "state_inputs/smk_04.RData": "b53d670222bc3e2ade4b40347894d83b",
+      "state_inputs/pop_04.RData": "8cbf684ebbde062ccd7a16e6fbf21b78",
+      "state_inputs/le_04.RData": "372d8a3e285918b67c31e4ae745e5e95"
+    },
+    "AR": {
+      "state_inputs/mort_rates/p.mort_05.RData": "e01d18f37a0e68255c32c4c579906123",
+      "state_inputs/smk_05.RData": "506201cbc2472b9a47811db0a20aad69",
+      "state_inputs/pop_05.RData": "70eb1ac9e1a59daf658192e4bb4ae783",
+      "state_inputs/le_05.RData": "92a48b54e0218de17eda1ac3cdb3ee52"
+    },
+    "CA": {
+      "state_inputs/mort_rates/p.mort_06.RData": "34bfeacecdefb80e348eb343f9197f76",
+      "state_inputs/smk_06.RData": "0b52ed72b4183d46d0274f510909ae38",
+      "state_inputs/pop_06.RData": "0b10a41e7fd4b4a6564108a95b7fbfae",
+      "state_inputs/le_06.RData": "8f32eecd7db71d5292db74465989b37b"
+    },
+    "CO": {
+      "state_inputs/mort_rates/p.mort_08.RData": "4eec2d8f9c9f7cb5378b5d8c3d88b64a",
+      "state_inputs/smk_08.RData": "481b0ad94f96a4bd316d179cc7bfc2b5",
+      "state_inputs/pop_08.RData": "63fb4caf1551f85bfe3cb9abcf6d677c",
+      "state_inputs/le_08.RData": "7f93710fa2d856013097526e33e7db58"
+    },
+    "CT": {
+      "state_inputs/mort_rates/p.mort_09.RData": "ccbf28228f9c353b44f4a2828962a178",
+      "state_inputs/smk_09.RData": "c29820ed43e91a36bad4439f5a59c694",
+      "state_inputs/pop_09.RData": "646cdacdd5f747ab9e64a51cc3138e94",
+      "state_inputs/le_09.RData": "c09f108e0880535e786aef37be508ada"
+    },
+    "DE": {
+      "state_inputs/mort_rates/p.mort_10.RData": "ab860759d8636d69f6d7f90341353e5b",
+      "state_inputs/smk_10.RData": "82ddac1384a70390b17004a36630e203",
+      "state_inputs/pop_10.RData": "24c08992f9ccd7ecf26e44d6551fcf61",
+      "state_inputs/le_10.RData": "ad1c9f3f04d500c3a45a4ecbc3b1c921"
+    },
+    "DC": {
+      "state_inputs/mort_rates/p.mort_11.RData": "d502ac735af990f8d47b30772e3b3fe4",
+      "state_inputs/smk_11.RData": "93b0d8734420087bec72eea9c73b8e4c",
+      "state_inputs/pop_11.RData": "1acb47710e3be5ddc12940af5527d99d",
+      "state_inputs/le_11.RData": "a09ce4b9f90e300738f24110c1c964ce"
+    },
+    "FL": {
+      "state_inputs/mort_rates/p.mort_12.RData": "c9f5381f7c1988fc27cdb96c81089170",
+      "state_inputs/smk_12.RData": "b6cfbfb4cc57e1c127d8cc25b2417101",
+      "state_inputs/pop_12.RData": "7a404100d427a6c91f7c907a62db4ae3",
+      "state_inputs/le_12.RData": "82b13acb8c9466b3d040e3a2b772bc84"
+    },
+    "GA": {
+      "state_inputs/mort_rates/p.mort_13.RData": "8a2d1c3ea0737a447fada0e60f589af9",
+      "state_inputs/smk_13.RData": "e83d3aacbbdb2abd2db6b22de3ba4ffd",
+      "state_inputs/pop_13.RData": "38d18add52e0138ae4ad98081490487a",
+      "state_inputs/le_13.RData": "cec34839ea3201bc4b71c371e5a80aee"
+    },
+    "HI": {
+      "state_inputs/mort_rates/p.mort_15.RData": "0ed8e4a8fb8180b22a12fccb897dd70c",
+      "state_inputs/smk_15.RData": "0c68627948110d06a76f32f38e3f7867",
+      "state_inputs/pop_15.RData": "9c2b1b52a897118c8cb88e70d6360d02",
+      "state_inputs/le_15.RData": "33cacaadaa0c51c6587d2d6c57b39d94"
+    },
+    "ID": {
+      "state_inputs/mort_rates/p.mort_16.RData": "e25c270a36f85f3fb8ccb5fb35936031",
+      "state_inputs/smk_16.RData": "64db4208d9c0299a35eafa9d21c24b9d",
+      "state_inputs/pop_16.RData": "e059f5ef9ee7863c086177c6420fd29a",
+      "state_inputs/le_16.RData": "911fc66206bdb93f5bebe48842dbd3e1"
+    },
+    "IL": {
+      "state_inputs/mort_rates/p.mort_17.RData": "21d1c7764b25d96c8c69d5b8b81a4773",
+      "state_inputs/smk_17.RData": "f58fec95ab430bd0f2f0d1d292b55e69",
+      "state_inputs/pop_17.RData": "ed9b24cc0a5144c1ff489f2f29b85240",
+      "state_inputs/le_17.RData": "4476bb485a45aae36bcd70df509c1802"
+    },
+    "IN": {
+      "state_inputs/mort_rates/p.mort_18.RData": "9d92e26861d9948ff089fd3674cc639d",
+      "state_inputs/smk_18.RData": "8e411ab118784cd2fcfc0bf13edd64dd",
+      "state_inputs/pop_18.RData": "8fd86ca39d99fddc6f0fb70061640b2e",
+      "state_inputs/le_18.RData": "11f364dfa392a7f2c4e28959b1a1d973"
+    },
+    "IA": {
+      "state_inputs/mort_rates/p.mort_19.RData": "472bf5ce39e8497f7d0a225f0ab35813",
+      "state_inputs/smk_19.RData": "4acfac0ee2927c70449174a361d5b740",
+      "state_inputs/pop_19.RData": "dacba13799af513b50c23c289efc4167",
+      "state_inputs/le_19.RData": "601c21a18521fd33b885ddbf0424d6a3"
+    },
+    "KS": {
+      "state_inputs/mort_rates/p.mort_20.RData": "cfd74bd8d10f521d79f55e60e807fae1",
+      "state_inputs/smk_20.RData": "a3ea5dea10e4364870208b76342c21aa",
+      "state_inputs/pop_20.RData": "fc4e132835f24c53ee219f8d078f8452",
+      "state_inputs/le_20.RData": "c66748db74646a8f50a2ee9de4741d67"
+    },
+    "KY": {
+      "state_inputs/mort_rates/p.mort_21.RData": "eccb97831805389cc41aaea798ee3065",
+      "state_inputs/smk_21.RData": "8b933c227066295ad86957d5cc8b8707",
+      "state_inputs/pop_21.RData": "8c134c60373916dcbd6f34292299ee88",
+      "state_inputs/le_21.RData": "a69b0c853cb95cbf21904f82271f3568"
+    },
+    "LA": {
+      "state_inputs/mort_rates/p.mort_22.RData": "dccfcf089661893231e9db7293b88fe4",
+      "state_inputs/smk_22.RData": "79763ac78fd347749bfe5dc9d30a6eed",
+      "state_inputs/pop_22.RData": "27a3b55b3dfaa1771f8646814a43512d",
+      "state_inputs/le_22.RData": "30c7404948d26d6607260384b54f6128"
+    },
+    "ME": {
+      "state_inputs/mort_rates/p.mort_23.RData": "06c01c47a23016ce937a2151605a7a5f",
+      "state_inputs/smk_23.RData": "9616c27d31d396f9e7c7490ada078ff4",
+      "state_inputs/pop_23.RData": "293cb6e3936783519c89faeebf664f6b",
+      "state_inputs/le_23.RData": "2e10f774ee46b12146f79b534862d80b"
+    },
+    "MD": {
+      "state_inputs/mort_rates/p.mort_24.RData": "9a6d2f9c1085d67349772626c7d9bb14",
+      "state_inputs/smk_24.RData": "d3f4b7f2178d6d92bc12d4fe8262518d",
+      "state_inputs/pop_24.RData": "b3ee41e265af2945131014d9d3d1f041",
+      "state_inputs/le_24.RData": "e65b2437e0cfb9db7f547e0421151331"
+    },
+    "MA": {
+      "state_inputs/mort_rates/p.mort_25.RData": "db97765f5654ed3d3c59ab5a15f02bc2",
+      "state_inputs/smk_25.RData": "cf127d034b58e90a259a7ef03e0182bd",
+      "state_inputs/pop_25.RData": "3fc68f417d429c0b9708d96974c9ff6c",
+      "state_inputs/le_25.RData": "c1e303b77368a89e7b65ae78d26d9581"
+    },
+    "MI": {
+      "state_inputs/mort_rates/p.mort_26.RData": "414d98c2da35aa2a9c72543a22e3452f",
+      "state_inputs/smk_26.RData": "822fd7995a4fb2e50562b4a03b690a5b",
+      "state_inputs/pop_26.RData": "ddcb524c373e5dfb8772413543d28593",
+      "state_inputs/le_26.RData": "92dc79bf2a663c7c6be639eb285ee0cb"
+    },
+    "MN": {
+      "state_inputs/mort_rates/p.mort_27.RData": "109775253b53450cba7794f1b3b3c640",
+      "state_inputs/smk_27.RData": "27280fc38a35028d444243fb4852aedb",
+      "state_inputs/pop_27.RData": "5ec2661532d8f4dd9c08cb0320345348",
+      "state_inputs/le_27.RData": "276a78fac2a09eace816c1a2cc224e9f"
+    },
+    "MS": {
+      "state_inputs/mort_rates/p.mort_28.RData": "049cf7b0109eed8e2d6a700d549d895e",
+      "state_inputs/smk_28.RData": "44197da6b546b1f78c4d78bb653c74c0",
+      "state_inputs/pop_28.RData": "31b43c075b245307bb600e86306f63ba",
+      "state_inputs/le_28.RData": "058a7d5c048f9423c3d80ef82446e2c0"
+    },
+    "MO": {
+      "state_inputs/mort_rates/p.mort_29.RData": "dba625934383f4ad21fd1a5a7d21f183",
+      "state_inputs/smk_29.RData": "40f43eb25dc1eeeeaebe415f79b21cc1",
+      "state_inputs/pop_29.RData": "1cbe305752560ba80318b5a248ac6e73",
+      "state_inputs/le_29.RData": "255d656b88392890c6ead86637fd443a"
+    },
+    "MT": {
+      "state_inputs/mort_rates/p.mort_30.RData": "83e15a5a2ce7810ab4a2abb67f73b9af",
+      "state_inputs/smk_30.RData": "03c914bfa27058916eac2c8cce193262",
+      "state_inputs/pop_30.RData": "169447f7b962b1a771986703dc44bd98",
+      "state_inputs/le_30.RData": "6840408e841487f68980d3014c4e351c"
+    },
+    "NE": {
+      "state_inputs/mort_rates/p.mort_31.RData": "64e42cfb348bbf933ca380db77cb84ce",
+      "state_inputs/smk_31.RData": "608b596adf26658314a10a464a586441",
+      "state_inputs/pop_31.RData": "1dd27220c2a53004e7de0cf1f3cd485b",
+      "state_inputs/le_31.RData": "67359eac80fdd9c51cc122581f2e1c69"
+    },
+    "NV": {
+      "state_inputs/mort_rates/p.mort_32.RData": "58969ed0116ca7edf3430e34ae836ca4",
+      "state_inputs/smk_32.RData": "1406631e877928e8eb6a39b60b51d449",
+      "state_inputs/pop_32.RData": "b80ecb0a63fae628bbcfd8792bc45826",
+      "state_inputs/le_32.RData": "ba6a856b0b91f38f84fa6cddc5ddb4c6"
+    },
+    "NH": {
+      "state_inputs/mort_rates/p.mort_33.RData": "e01c980454c8c7fa0a0eb19cd4311ffe",
+      "state_inputs/smk_33.RData": "cb9a41da65beda83e7fd38adfc78092d",
+      "state_inputs/pop_33.RData": "c957d52a9089c3f3627dfded1bde7a64",
+      "state_inputs/le_33.RData": "c61448108836cbbf5ff2a37aadfb813f"
+    },
+    "NJ": {
+      "state_inputs/mort_rates/p.mort_34.RData": "3b915dcd378a039cdf1b84ca1b0f4a95",
+      "state_inputs/smk_34.RData": "f1ee8056602f3b7d2b52253b4abfe940",
+      "state_inputs/pop_34.RData": "3a2150e37d63fba6085427ec4ea1df27",
+      "state_inputs/le_34.RData": "285a3187fae435213ab075b5a91cac5a"
+    },
+    "NM": {
+      "state_inputs/mort_rates/p.mort_35.RData": "2e1b2ecdfbba14cf69006bdbcb4fd664",
+      "state_inputs/smk_35.RData": "34bada4abe7cb7fc8cc3d99d45c6cfed",
+      "state_inputs/pop_35.RData": "12d4ebc0e806402186811f482ac7e32f",
+      "state_inputs/le_35.RData": "bf1173a1877e6c86bcfa2300da9e56c8"
+    },
+    "NY": {
+      "state_inputs/mort_rates/p.mort_36.RData": "bb6d79a7c428e0cc37d94592b9afbac5",
+      "state_inputs/smk_36.RData": "547b33bf1ff9077b847d31c913f6b5f6",
+      "state_inputs/pop_36.RData": "1efc967a161db3d0f292cebe9386c4f7",
+      "state_inputs/le_36.RData": "1d89acc6ad3ebbb75f48867f74e84443"
+    },
+    "NC": {
+      "state_inputs/mort_rates/p.mort_37.RData": "f051393974ab34fcb3f85d9b0c5f3ace",
+      "state_inputs/smk_37.RData": "6c60b071d78289f8e708435f97f73520",
+      "state_inputs/pop_37.RData": "0c38beb07b9d37f86b7cca8bc9056e94",
+      "state_inputs/le_37.RData": "7ea3232466efd2a0442ed9e2d132fdde"
+    },
+    "ND": {
+      "state_inputs/mort_rates/p.mort_38.RData": "eab6bd241a884e92aa12e81ab570e43a",
+      "state_inputs/smk_38.RData": "1f36b8ca3f9187ab4ea992a9d089d5e8",
+      "state_inputs/pop_38.RData": "b7f3a5990981296ead93466f69adf3e0",
+      "state_inputs/le_38.RData": "74fe40dc61ca30c7191f6b5fc24e60c6"
+    },
+    "OH": {
+      "state_inputs/mort_rates/p.mort_39.RData": "4b2edbbf3252162fa065078eccb990ac",
+      "state_inputs/smk_39.RData": "46859402e6ad17f0c9b7f68b7a7d16e9",
+      "state_inputs/pop_39.RData": "ae3b8f5e98733d301558ad9b174981b4",
+      "state_inputs/le_39.RData": "b1e7c4a34d38cf5e935f582baa8873a2"
+    },
+    "OK": {
+      "state_inputs/mort_rates/p.mort_40.RData": "f1a1bdc2f55686fa14e468ed244b9c3b",
+      "state_inputs/smk_40.RData": "46d5b3a1c5312c0237f63f8890ab0db6",
+      "state_inputs/pop_40.RData": "efbc9e12f036cbbff7a4b302feba40f2",
+      "state_inputs/le_40.RData": "1d0024ad05b618593779d85866b2108a"
+    },
+    "OR": {
+      "state_inputs/mort_rates/p.mort_41.RData": "57b6ccbe1d9f5338ffd93256a595b878",
+      "state_inputs/smk_41.RData": "3681d0ca21c924414572a750665c2137",
+      "state_inputs/pop_41.RData": "336608ccf016cf78f1734f6297c77b51",
+      "state_inputs/le_41.RData": "6ca92741064b40039f7c0c569e42e589"
+    },
+    "PA": {
+      "state_inputs/mort_rates/p.mort_42.RData": "8c84ab4859b0b8eb8e557e6f75456a87",
+      "state_inputs/smk_42.RData": "445421028ea54c5fb0fc9533e7dd2634",
+      "state_inputs/pop_42.RData": "b23e6ebfff40e9bb744a1a24ef69fc81",
+      "state_inputs/le_42.RData": "663619cc489e88e48d949c2a57fef466"
+    },
+    "RI": {
+      "state_inputs/mort_rates/p.mort_44.RData": "8dd8e6285e3bdf70b4c7bb91a8f3f87c",
+      "state_inputs/smk_44.RData": "40ac1189d77b32fd093375ed64c3d776",
+      "state_inputs/pop_44.RData": "535d64be97c60a96bfa3379ddf4a58de",
+      "state_inputs/le_44.RData": "852f74e46f8a4c6439acbbfb7193c7e0"
+    },
+    "SC": {
+      "state_inputs/mort_rates/p.mort_45.RData": "cb99b111e898a65f55b7a3baf50efe01",
+      "state_inputs/smk_45.RData": "b792914a7f300d2515e02883dfe73ef8",
+      "state_inputs/pop_45.RData": "2a5884f909e526411607f02f2eba51e0",
+      "state_inputs/le_45.RData": "1f55aa2aec72cd9c71bc2f3a8e6fbfa0"
+    },
+    "SD": {
+      "state_inputs/mort_rates/p.mort_46.RData": "e766f05f42c1d2776de7139eb7f8ecd2",
+      "state_inputs/smk_46.RData": "09721761729888de0bcc421902d1a0f2",
+      "state_inputs/pop_46.RData": "6cb329a654565c167150de7c648a4105",
+      "state_inputs/le_46.RData": "21451dec8ae9f879107dbabd0efa2a01"
+    },
+    "TN": {
+      "state_inputs/mort_rates/p.mort_47.RData": "c5922bb944e62adbef740dc388248384",
+      "state_inputs/smk_47.RData": "3ff7a8708efff36c7a6364acbad65651",
+      "state_inputs/pop_47.RData": "1cb24e148b60cb61b43930560ad34871",
+      "state_inputs/le_47.RData": "57ab296e6d769db45beb83564548a886"
+    },
+    "TX": {
+      "state_inputs/mort_rates/p.mort_48.RData": "38595e3be461a67dfc86e84ee25e7995",
+      "state_inputs/smk_48.RData": "adc50714934846c7d968e133b5971500",
+      "state_inputs/pop_48.RData": "6075748b7a5509b22f957bbd73cfc7de",
+      "state_inputs/le_48.RData": "59b0973bca396916c6989bd5f57a59ed"
+    },
+    "UT": {
+      "state_inputs/mort_rates/p.mort_49.RData": "9489f5f498b036f8e2378cdc9e9251b8",
+      "state_inputs/smk_49.RData": "b64383e5948f2284c3a93309dc838b0c",
+      "state_inputs/pop_49.RData": "729b1902fdee790e0290be70bea06a48",
+      "state_inputs/le_49.RData": "1c823e2d4b8e19e1eb79994de0f43271"
+    },
+    "VT": {
+      "state_inputs/mort_rates/p.mort_50.RData": "4f4c1fc5334aee208fc3d6c6b6306566",
+      "state_inputs/smk_50.RData": "eef332df3ee13e9800f17144f470d525",
+      "state_inputs/pop_50.RData": "ecb2836d04693429d8f682c2a3ddbcde",
+      "state_inputs/le_50.RData": "1e5dce6ae03dc51c95a1aff005e85c08"
+    },
+    "VA": {
+      "state_inputs/mort_rates/p.mort_51.RData": "3591f489521afe93f5c4fd6e75df92b0",
+      "state_inputs/smk_51.RData": "ec1805f07d14661d30707659b82c8e42",
+      "state_inputs/pop_51.RData": "e9d722a2e916c5dbb9c14cdfe33eb367",
+      "state_inputs/le_51.RData": "1bf6d71c38d6b87028724a8e23569108"
+    },
+    "WA": {
+      "state_inputs/mort_rates/p.mort_53.RData": "b47ce10288ebb6ae3107f324dd4e760e",
+      "state_inputs/smk_53.RData": "a11d925d3ec35dcc1e080e70a0c8aa79",
+      "state_inputs/pop_53.RData": "0eb6af0ab7d556b9ca4e2fbf7db1da7f",
+      "state_inputs/le_53.RData": "1ac2638724dca27e8e69df7cb9343431"
+    },
+    "WV": {
+      "state_inputs/mort_rates/p.mort_54.RData": "8090e81dba5e4f5c950b7e76cd1aee7d",
+      "state_inputs/smk_54.RData": "19da7a814f6c21d8dc9ffa1fd9ab8324",
+      "state_inputs/pop_54.RData": "f65763ee7f5007953ceee4d4cc730d56",
+      "state_inputs/le_54.RData": "6cec314b7d8c200a6dc6bf4e43a5ce4e"
+    },
+    "WI": {
+      "state_inputs/mort_rates/p.mort_55.RData": "882458929637aad7015007175869d432",
+      "state_inputs/smk_55.RData": "02fbe745a3adfe88f2e99941c7712a8f",
+      "state_inputs/pop_55.RData": "e813cf6ed75c6fa5307b3c4cb8d7bd2b",
+      "state_inputs/le_55.RData": "5e7ee6c53097740a279aba44f952cb9a"
+    },
+    "WY": {
+      "state_inputs/mort_rates/p.mort_56.RData": "7890933e417548f42ffa6cdd5cb68b6c",
+      "state_inputs/smk_56.RData": "d8060b7a17eb4d70692b36469bbbc5ec",
+      "state_inputs/pop_56.RData": "e1e02b3a2c87f3db00c6c4db2304e9fd",
+      "state_inputs/le_56.RData": "63453903dda5c47ca38b54b86bf262b1"
+    }
+  }
+}

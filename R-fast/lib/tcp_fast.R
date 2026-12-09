@@ -32,7 +32,26 @@ cohyears <- endbc - startbc + 1
 v_calyears <- 1:cohyears
 v_stdbirths <- rep(1000000, times = 193)
 
-statepop <- usmap::statepop
+# Age groups of the TCP tool tables: prevalence by age, and deaths avoided / life-years gained by
+# age at death (rows of the age x calendar-year matrices are ages 0-99).
+tcp_agegroups <- c("12-17", "18-24", "25-44", "45-64", "65p", "18-99")
+tcp_agel <- c(12, 18, 25, 45, 65, 18)
+tcp_ageu <- c(17, 24, 44, 64, 99, 99)
+# Yearly sums of an age x year matrix over each age group: years x groups.
+grp_colsums <- function(AP) {
+  m <- vapply(seq_along(tcp_agegroups), function(k) colSums(AP[(tcp_agel[k]:tcp_ageu[k]) + 1, , drop = FALSE]),
+              numeric(ncol(AP)))
+  m <- matrix(m, nrow = ncol(AP))
+  dimnames(m) <- list(colnames(AP), tcp_agegroups)
+  m
+}
+
+# The dataset alone: usmap::statepop would load usmap's namespace (and rlang, cli), ~0.3 s.
+statepop <- local({
+  e <- new.env()
+  utils::data("statepop", package = "usmap", envir = e)
+  as.data.frame(e$statepop)
+})
 
 fips_to_abbr <- function(fips2) {
   fips2 <- sprintf("%02d", as.integer(fips2))
@@ -146,23 +165,13 @@ r_layouts <- function(g) {
   g
 }
 
+# data_dir: the packed model inputs file (data/model_inputs/state_inputs.rds, read with
+# lib/model_inputs.R, which must be sourced) or a folder holding state_inputs/ with the .RData files.
 get_state <- function(fipscode, data_dir) {
   key <- paste(data_dir, fipscode)
   if (identical(.cache$key, key)) return(.cache$state)
 
-  e <- new.env()
-  load(file.path(data_dir, "state_inputs", "mort_rates", paste0("p.mort_", fipscode, ".RData")), envir = e)
-  load(file.path(data_dir, "state_inputs", paste0("smk_", fipscode, ".RData")), envir = e)
-  load(file.path(data_dir, "state_inputs", paste0("pop_", fipscode, ".RData")), envir = e)
-  load(file.path(data_dir, "state_inputs", paste0("le_", fipscode, ".RData")), envir = e)
-
-  s <- list(
-    M = list(initAC = e$m_M.initAC, cessAC = e$m_M.cessAC, NS.LE = e$m_M.NS.LE, census = e$df_M.census_data,
-             mort = prepare_mortality(e$m_p_M.mortNS_AC, e$m_p_M.mortCS_AC, e$a_p_M.mortYSQ_AC),
-             mort_ap = prepare_mort_ap(e$m_p_M.mortNS_AP, e$m_p_M.mortCS_AP, e$a_p_M.mortYSQ_AP, e$df_M.census_data)),
-    F = list(initAC = e$m_F.initAC, cessAC = e$m_F.cessAC, NS.LE = e$m_F.NS.LE, census = e$df_F.census_data,
-             mort = prepare_mortality(e$m_p_F.mortNS_AC, e$m_p_F.mortCS_AC, e$a_p_F.mortYSQ_AC),
-             mort_ap = prepare_mort_ap(e$m_p_F.mortNS_AP, e$m_p_F.mortCS_AP, e$a_p_F.mortYSQ_AP, e$df_F.census_data)))
+  s <- if (dir.exists(data_dir)) state_from_rdata(data_dir, fipscode) else state_from_packed(data_dir, fipscode)
   cc <- as.character(startbc:endbc)
   for (g in c("M", "F")) {  # the kernel's inputs: the birth cohorts, age x cohort
     s[[g]]$initAC_cc <- s[[g]]$initAC[, cc]
@@ -171,6 +180,56 @@ get_state <- function(fipscode, data_dir) {
   .cache$key <- key
   .cache$state <- s
   s
+}
+
+# get_state() from the .RData files in data_dir/state_inputs.
+state_from_rdata <- function(data_dir, fipscode) {
+  e <- new.env()
+  load(file.path(data_dir, "state_inputs", "mort_rates", paste0("p.mort_", fipscode, ".RData")), envir = e)
+  load(file.path(data_dir, "state_inputs", paste0("smk_", fipscode, ".RData")), envir = e)
+  load(file.path(data_dir, "state_inputs", paste0("pop_", fipscode, ".RData")), envir = e)
+  load(file.path(data_dir, "state_inputs", paste0("le_", fipscode, ".RData")), envir = e)
+  list(
+    M = list(initAC = e$m_M.initAC, cessAC = e$m_M.cessAC, NS.LE = e$m_M.NS.LE, census = e$df_M.census_data,
+             mort = prepare_mortality(e$m_p_M.mortNS_AC, e$m_p_M.mortCS_AC, e$a_p_M.mortYSQ_AC),
+             mort_ap = prepare_mort_ap(e$m_p_M.mortNS_AP, e$m_p_M.mortCS_AP, e$a_p_M.mortYSQ_AP, e$df_M.census_data)),
+    F = list(initAC = e$m_F.initAC, cessAC = e$m_F.cessAC, NS.LE = e$m_F.NS.LE, census = e$df_F.census_data,
+             mort = prepare_mortality(e$m_p_F.mortNS_AC, e$m_p_F.mortCS_AC, e$a_p_F.mortYSQ_AC),
+             mort_ap = prepare_mort_ap(e$m_p_F.mortNS_AP, e$m_p_F.mortCS_AP, e$a_p_F.mortYSQ_AP, e$df_F.census_data)))
+}
+
+# get_state() from the packed model inputs (lib/model_inputs.R): the same values as reading the
+# .RData-shaped objects (state_inputs_env()) through prepare_mortality(), whose long-form mortality
+# is the age x cohort matrices cohort by cohort, without building that long form.
+state_from_packed <- function(data_dir, fipscode) {
+  if (exists("mi_ysq_shapes_cpp", envir = .kernel, inherits = FALSE)) return(state_from_packed_cpp(data_dir, fipscode))
+  lapply(state_inputs_packed(data_dir, fipscode), function(d) {
+    a <- d$mort_ac
+    if (ncol(a$NS) != .nc || dim(a$YSQ)[3] != 40) stop("packed model inputs: unexpected grid")
+    list(initAC = d$initAC, cessAC = d$cessAC, NS.LE = d$NS.LE, census = d$census,
+         mort = list(survNS_ac = 1 - a$NS, survCS_ac = 1 - a$CS, survYSQ_jt = aperm(1 - a$YSQ, c(3, 1, 2))),
+         mort_ap = prepare_mort_ap(d$NS_AP, d$CS_AP, d$YSQ_AP, d$census))
+  })
+}
+
+# state_from_packed() with the former-smoker arrays built by the compiled kernel (identical values;
+# the R version builds the full YSQ age x year array first, ~3x slower).
+state_from_packed_cpp <- function(data_dir, fipscode) {
+  D <- mi_state_arrays(data_dir, fipscode)
+  dn <- read_model_inputs(data_dir)$dimnames
+  lapply(D[c("M", "F")], function(d) {
+    if (length(mi_ac_cols) != .nc || dim(d$YSQ)[3] != 40) stop("packed model inputs: unexpected grid")
+    y <- .kernel$mi_ysq_shapes_cpp(d$YSQ, d$NS, mi_ac_cols, mi_ap_lin, mi_nA, mi_nG, mi_nysq)
+    NS_AP <- mi_ap(d$NS)
+    CS_AP <- mi_ap(d$CS)
+    census <- mi_census(d, dn)
+    m_popdist <- as.matrix(census)
+    colnames(m_popdist) <- as.character(startbc:endbc)
+    list(initAC = structure(d$init, dimnames = dn$initAC), cessAC = structure(d$cess, dimnames = dn$initAC),
+         NS.LE = structure(d$LE, dimnames = dn$NS.LE), census = census,
+         mort = list(survNS_ac = 1 - unname(mi_ac(d$NS)), survCS_ac = 1 - unname(mi_ac(d$CS)), survYSQ_jt = y$survYSQ_jt),
+         mort_ap = list(popdist = m_popdist, dCS = CS_AP - NS_AP, dYSQ_jt = y$dYSQ_jt))
+  })
 }
 
 # The state's no-policy baseline for one sex (g = "M" or "F"), run on first use and kept with the
@@ -287,7 +346,8 @@ mort_outcomes <- function(m_SAD_AP, m_NS.LE, full = TRUE) {
 
   list(df_SAD_AP = df_SAD_AP, v_SADyear = v_SADyear,
        df_YLL_AP = df_YLL_AP, v_YLLyear = v_YLLyear,
-       m_SAD_AC = m_SAD_AC, m_YLL_AC = m_YLL_AC)
+       m_SAD_AC = m_SAD_AC, m_YLL_AC = m_YLL_AC,
+       m_SADgrp = grp_colsums(m_SAD_AP), m_YLLgrp = grp_colsums(m_YLL_AP))
 }
 
 # Cohort model plus mortality outcomes for one sex. g holds that sex's cached state inputs.
@@ -345,9 +405,13 @@ run_lean <- function(g, effI, effC, base = NULL) {
   names(v_SADyear) <- names(v_YLLyear) <- colnames(g$mort_ap$popdist)
   m_SAD_AC <- k$SAD_AC; m_YLL_AC <- k$YLL_AC
   dimnames(m_SAD_AC) <- dimnames(m_YLL_AC) <- .ac_dimnames
+  m_SAD_AP <- k$SAD
+  dimnames(m_SAD_AP) <- dimnames(g$mort_ap$popdist)
   out <- list(prev = list(m_popAP = m_popAP, m_smokersAP = k$smkAP),
               mort = list(df_SAD_AP = NULL, v_SADyear = v_SADyear, df_YLL_AP = NULL, v_YLLyear = v_YLLyear,
-                          m_SAD_AC = m_SAD_AC, m_YLL_AC = m_YLL_AC))
+                          m_SAD_AC = m_SAD_AC, m_YLL_AC = m_YLL_AC,
+                          m_SADgrp = grp_colsums(m_SAD_AP),
+                          m_YLLgrp = grp_colsums(m_SAD_AP * g$NS.LE[, seq_len(ncol(m_SAD_AP)), drop = FALSE])))
   if (is.null(effI)) out$kernel <- k[c("popAP", "smkAP", "SAD", "NS", "CS", "F")]
   out
 }
@@ -552,19 +616,23 @@ generate_TCPoutput <- function(l_prev_out, fipscode, policyyear,
   make_cohort_long <- function(M_mat, F_mat, value_M, value_F) {
     age <- rep(0:99, times = length(coh_keep))
     cohort <- rep(coh_keep, each = 100)
-    out <- data.frame(year = as.integer(cohort) + age, cohort = cohort, stringsAsFactors = FALSE)
+    out <- data.frame(year = as.integer(cohort) + age, age = as.character(age), cohort = cohort,
+                      stringsAsFactors = FALSE)
     out[[value_M]] <- as.numeric(M_mat)
     out[[value_F]] <- as.numeric(F_mat)
     out[out$year >= policyyear, , drop = FALSE]
   }
-  make_all <- function(v_base_M, v_pol_M, v_base_F, v_pol_F, col_M, col_F) {
-    yrs <- as.integer(names(v_base_M))
-    if (length(yrs) == 0) stop("Annual vectors must have names equal to calendar years.")
+  # ALL rows by age group (age at death): one block of years per group
+  make_all <- function(m_base_M, m_pol_M, m_base_F, m_pol_F, col_M, col_F) {
+    yrs <- as.integer(rownames(m_base_M))
+    if (length(yrs) == 0) stop("Age-group sums must have row names equal to calendar years.")
     ord <- order(yrs)
-    df <- data.frame(year = yrs[ord], cohort = "ALL", stringsAsFactors = FALSE)
-    df[[col_M]] <- cumsum(as.numeric(v_base_M)[ord] - as.numeric(v_pol_M)[ord])
-    df[[col_F]] <- cumsum(as.numeric(v_base_F)[ord] - as.numeric(v_pol_F)[ord])
-    df[df$year >= policyyear, , drop = FALSE]
+    do.call(rbind, lapply(seq_along(tcp_agegroups), function(k) {
+      df <- data.frame(year = yrs[ord], age = tcp_agegroups[k], cohort = "ALL", stringsAsFactors = FALSE)
+      df[[col_M]] <- cumsum(m_base_M[ord, k] - m_pol_M[ord, k])
+      df[[col_F]] <- cumsum(m_base_F[ord, k] - m_pol_F[ord, k])
+      df[df$year >= policyyear, , drop = FALSE]
+    }))
   }
 
   p <- l_prev_out
@@ -572,15 +640,15 @@ generate_TCPoutput <- function(l_prev_out, fipscode, policyyear,
     make_cohort_long(cum_by_age(p$male_base_mort_obj$m_SAD_AC, p$male_mort_obj$m_SAD_AC),
                      cum_by_age(p$female_base_mort_obj$m_SAD_AC, p$female_mort_obj$m_SAD_AC),
                      "deaths_avoided_males", "deaths_avoided_females"),
-    make_all(p$male_base_mort_obj$v_SADyear, p$male_mort_obj$v_SADyear,
-             p$female_base_mort_obj$v_SADyear, p$female_mort_obj$v_SADyear,
+    make_all(p$male_base_mort_obj$m_SADgrp, p$male_mort_obj$m_SADgrp,
+             p$female_base_mort_obj$m_SADgrp, p$female_mort_obj$m_SADgrp,
              "deaths_avoided_males", "deaths_avoided_females"))
   lygfile <- rbind(
     make_cohort_long(cum_by_age(p$male_base_mort_obj$m_YLL_AC, p$male_mort_obj$m_YLL_AC),
                      cum_by_age(p$female_base_mort_obj$m_YLL_AC, p$female_mort_obj$m_YLL_AC),
                      "cLYG_males", "cLYG_females"),
-    make_all(p$male_base_mort_obj$v_YLLyear, p$male_mort_obj$v_YLLyear,
-             p$female_base_mort_obj$v_YLLyear, p$female_mort_obj$v_YLLyear,
+    make_all(p$male_base_mort_obj$m_YLLgrp, p$male_mort_obj$m_YLLgrp,
+             p$female_base_mort_obj$m_YLLgrp, p$female_mort_obj$m_YLLgrp,
              "cLYG_males", "cLYG_females"))
   deathsfile$policy_year <- policyyear
   lygfile$policy_year <- policyyear
@@ -634,7 +702,8 @@ tcp_tables_scenario <- function(fipscode, m.initiation.effect, m.cessation.effec
                             g$mort$survNS_ac, g$mort$survCS_ac, g$mort$survYSQ_jt, v_stdbirths[1:.nc],
                             g$mort_ap$popdist, g$mort_ap$dCS, g$mort_ap$dYSQ_jt, g$NS.LE, base$kernel, m$keep)
     list(SAD_AC = k$SAD_AC, YLL_AC = k$YLL_AC, v_SADyear = k$vSAD, v_YLLyear = k$vYLL,
-         smk = k$smk, pop = k$pop, smk_grp = as.vector(k$smk_grp), pop_grp = as.vector(k$pop_grp))
+         smk = k$smk, pop = k$pop, smk_grp = as.vector(k$smk_grp), pop_grp = as.vector(k$pop_grp),
+         SADgrp = k$sad_grp, YLLgrp = k$yll_grp)
   }
   tcp_values(m, kernel_extract(s$M, base_M), kernel_extract(s$F, base_F))
 }
@@ -656,6 +725,7 @@ tcp_extract <- function(prev, mort, m) {
   cs <- function(x, rows) colSums(x[rows, m$col_of, drop = FALSE])
   list(SAD_AC = mort$m_SAD_AC[, m$coh_keep, drop = FALSE], YLL_AC = mort$m_YLL_AC[, m$coh_keep, drop = FALSE],
        v_SADyear = mort$v_SADyear, v_YLLyear = mort$v_YLLyear,
+       SADgrp = unname(mort$m_SADgrp), YLLgrp = unname(mort$m_YLLgrp),
        smk = prev$m_smokersAP[m$cell], pop = prev$m_popAP[m$cell],
        smk_grp = unlist(lapply(m$group_rows, function(rows) cs(prev$m_smokersAP, rows))),
        pop_grp = unlist(lapply(m$group_rows, function(rows) cs(prev$m_popAP, rows))))
@@ -671,11 +741,13 @@ tcp_values <- function(m, M, F) {
     as.numeric(d)[m$long_keep]
   }
   cum_all <- function(b_v, p_v) cumsum(b_v - as.numeric(p_v)[m$all_ord])[m$all_keep]
+  # by age group (age at death), one block of years per group, in tcp_agegroups order
+  cum_grp <- function(b_m, p_m) unlist(lapply(seq_len(ncol(b_m)), function(k) cum_all(b_m[, k], p_m[, k])))
   mort_values <- function(what, cols) {
     v <- cbind(c(cum_long(m$base[[paste0("M_", what, "_AC")]], M[[paste0(what, "_AC")]]),
-                 cum_all(m$base[[paste0("M_", what, "year")]], M[[paste0("v_", what, "year")]])),
+                 cum_grp(m$base[[paste0("M_", what, "grp")]], M[[paste0(what, "grp")]])),
                c(cum_long(m$base[[paste0("F_", what, "_AC")]], F[[paste0(what, "_AC")]]),
-                 cum_all(m$base[[paste0("F_", what, "year")]], F[[paste0("v_", what, "year")]])))
+                 cum_grp(m$base[[paste0("F_", what, "grp")]], F[[paste0(what, "grp")]])))
     colnames(v) <- cols
     v
   }
@@ -724,8 +796,13 @@ tcp_layout <- function(p, policyyear, s_cohorts) {
   all_years <- as.integer(names(p$male_base_mort_obj$v_SADyear))
   all_ord <- order(all_years)
   all_keep <- all_years[all_ord] >= policyyear
-  mort_labels <- data.frame(year = c(long_year[long_keep], all_years[all_ord][all_keep]),
-                            cohort = c(rep(coh_keep, each = 100)[long_keep], rep("ALL", sum(all_keep))),
+  # age: the cohort's age that year for cohort rows; the age group (age at death) for ALL rows,
+  # one block of years per group
+  long_age <- rep(0:99, times = length(coh_keep))
+  ng <- length(tcp_agegroups)
+  mort_labels <- data.frame(year = c(long_year[long_keep], rep(all_years[all_ord][all_keep], ng)),
+                            age = c(as.character(long_age[long_keep]), rep(tcp_agegroups, each = sum(all_keep))),
+                            cohort = c(rep(coh_keep, each = 100)[long_keep], rep("ALL", ng * sum(all_keep))),
                             policy_year = policyyear, stringsAsFactors = FALSE)
   base <- list()
   for (g in c("M", "F")) {
@@ -733,6 +810,7 @@ tcp_layout <- function(p, policyyear, s_cohorts) {
     for (what in c("SAD", "YLL")) {
       base[[paste0(g, "_", what, "_AC")]] <- b[[paste0("m_", what, "_AC")]][, coh_keep, drop = FALSE]
       base[[paste0(g, "_", what, "year")]] <- as.numeric(b[[paste0("v_", what, "year")]])[all_ord]
+      base[[paste0(g, "_", what, "grp")]] <- unname(b[[paste0("m_", what, "grp")]])[all_ord, , drop = FALSE]
     }
   }
 

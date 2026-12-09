@@ -14,22 +14,47 @@ us_age_group_sort <- c("12-17" = 0, "18-24" = 1, "25-44" = 2, "45-64" = 3, "65p"
 load_us_population <- function(path, cache_dir = tools::R_user_dir("tcp_fast", "cache")) {
   path <- normalizePath(path)
   info <- file.info(path)
-  key <- paste("v4", path, info$size, as.numeric(info$mtime))
+  key <- paste("v5", path, info$size, as.numeric(info$mtime))
   cache_file <- file.path(cache_dir, "us_population.rds")
+  # Every state and sex has the same key vectors: the cache stores each distinct one once (reading
+  # 102 copies of the same strings took most of the load time) and the entries refer to it.
+  key_fields <- c("exact_key", "band_key")
   if (file.exists(cache_file)) {
     cached <- readRDS(cache_file)
-    if (identical(cached$key, key)) return(cached$pop)
+    if (identical(cached$key, key)) {
+      pop <- cached$pop
+      for (st in names(pop)) for (sx in names(pop[[st]])) for (k in key_fields) {
+        pop[[st]][[sx]][[k]] <- cached$keys[[pop[[st]][[sx]][[k]]]]
+      }
+      return(pop)
+    }
   }
-  df <- vroom::vroom(path, delim = ",", col_types = "cccciiic", progress = FALSE, num_threads = 1)
-  w <- as.numeric(df$model_population)
-  sex <- tolower(df$sex)
-  exact_key <- paste(df$cohort_year, df$year, df$age)
-  rows <- split(seq_len(nrow(df)), list(df$abbr, sex), sep = "|")
+  # The CSV has a row per state, sex, cohort, year and age (about 3 million): rows are grouped on
+  # integer codes and the text keys built once per distinct (cohort, year, age).
+  df <- vroom::vroom(path, delim = ",", col_types = "cffcfiid", progress = FALSE, num_threads = 1)
+  ua <- levels(df$abbr)
+  ab <- as.integer(df$abbr)
+  na_ab <- length(ua)
+  lower_u <- tolower(levels(df$sex))
+  sx_names <- unique(lower_u)
+  sx_code <- match(lower_u, sx_names)[as.integer(df$sex)]
+  w <- df$model_population
+  yc <- df$year - min(df$year, na.rm = TRUE) + 1L
+  ny <- max(yc, na.rm = TRUE)
+  cy <- levels(df$cohort_year)
+  cc <- as.integer(df$cohort_year)
+  kc <- cc + length(cy) * ((yc - 1) + ny * (df$age - min(df$age, na.rm = TRUE)))
+  first <- which(!duplicated(kc))
+  exact_key <- paste(cy[cc[first]], df$year[first], df$age[first])[match(kc, kc[first])]
+  grp <- ab + na_ab * (sx_code - 1)
+  o <- order(grp, method = "radix")
+  rows <- split(o, grp[o])
   pop <- list()
-  for (st in unique(df$abbr)) {
+  for (a in ab[!duplicated(ab)]) {
+    st <- ua[a]
     pop[[st]] <- list()
     for (sx in c("male", "female")) {
-      i <- rows[[paste(st, sx, sep = "|")]]
+      i <- rows[[as.character(a + na_ab * (match(sx, sx_names) - 1))]]
       pop[[st]][[sx]] <- list(exact_key = exact_key[i], exact = w[i])
     }
   }
@@ -37,11 +62,11 @@ load_us_population <- function(path, cache_dir = tools::R_user_dir("tcp_fast", "
   bands <- do.call(rbind, lapply(names(us_age_bands), function(label) {
     r <- us_age_bands[[label]]
     i <- which(df$age >= r[1] & df$age <= r[2])
-    grp <- paste(df$abbr[i], sex[i], df$year[i])
-    u <- unique(grp)
-    first <- i[match(u, grp)]
-    data.frame(abbr = df$abbr[first], sex = sex[first], key = paste(df$year[first], label),
-               sum = as.numeric(rowsum(w[i], match(grp, u), na.rm = TRUE)))
+    g <- ab[i] + na_ab * ((sx_code[i] - 1) + length(sx_names) * (yc[i] - 1))
+    keep <- !duplicated(g)
+    first <- i[keep]
+    data.frame(abbr = as.character(df$abbr[first]), sex = sx_names[sx_code[first]], key = paste(df$year[first], label),
+               sum = as.numeric(rowsum(w[i], match(g, g[keep]), na.rm = TRUE)))
   }))
   brows <- split(seq_len(nrow(bands)), list(bands$abbr, bands$sex), sep = "|")
   for (st in names(pop)) {
@@ -52,7 +77,18 @@ load_us_population <- function(path, cache_dir = tools::R_user_dir("tcp_fast", "
     }
   }
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
-  saveRDS(list(key = key, pop = pop), cache_file)
+  keys <- list()
+  stored <- pop
+  for (st in names(stored)) for (sx in names(stored[[st]])) for (k in key_fields) {
+    v <- stored[[st]][[sx]][[k]]
+    j <- Position(function(u) identical(u, v), keys)
+    if (is.na(j)) {
+      keys[[length(keys) + 1]] <- v
+      j <- length(keys)
+    }
+    stored[[st]][[sx]][[k]] <- j
+  }
+  saveRDS(list(key = key, keys = keys, pop = stored), cache_file)
   pop
 }
 

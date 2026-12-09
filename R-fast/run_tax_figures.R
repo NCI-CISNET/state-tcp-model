@@ -19,7 +19,7 @@
 # full prevalence arrays, ~50 MB per scenario), which nothing downstream uses.
 #
 # usage: Rscript R-fast/run_tax_figures.R [--config=<config.yml>] [--<setting>=<value> ...]
-#   Settings: data-dir, prices (inputs); out-dir, policy-year, tax-increases, states, plots,
+#   Settings: model-inputs, prices (inputs); out-dir, policy-year, tax-increases, states, plots,
 #   formats, html, workers (figures). See config.example.yml.
 fast_dir <- dirname(normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1])))
 source(file.path(fast_dir, "lib", "packages.R"))
@@ -29,10 +29,15 @@ suppressMessages({ library(parallel) })
 repo <- dirname(fast_dir)
 source(file.path(fast_dir, "lib", "config.R"))
 source(file.path(fast_dir, "lib", "tcp_fast.R"))
+source(file.path(fast_dir, "lib", "model_inputs.R"))
 
 settings <- read_settings(file.path(fast_dir, "config.yml"))
-data_dir <- normalizePath(settings$get("inputs", "data_dir", type = "path", required = TRUE))
-prices_csv <- settings$get("inputs", "prices", type = "path", required = TRUE)
+# The packed model inputs in this repo, or a folder holding state_inputs/ with the .RData files.
+data_dir <- normalizePath(settings$get("inputs", "model_inputs", type = "path",
+                                       default = file.path(repo, "data", "model_inputs", "state_inputs.rds")), mustWork = TRUE)
+if (!dir.exists(data_dir)) invisible(load_model_inputs(data_dir))   # decoded once, shared by the workers
+prices_csv <- settings$get("inputs", "prices", type = "path",
+                           default = file.path(repo, "data", "taxes", "cigarette_prices_by_state_2025.csv"))
 out_dir <- settings$get("figures", "out_dir", type = "path", required = TRUE)
 policy_year <- settings$get("figures", "policy_year", type = "int", default = 2025L)
 tax_increases <- settings$get("figures", "tax_increases", type = "ints", default = 1:5)

@@ -22,35 +22,66 @@
 # grid.raw_dir: one CSV per (state, representative scenario, output type) with all policy years
 #   stacked, as the original per-scenario runs wrote them: <ST>_{deaths,lyg,results}_<ppp>_t<tax>.csv
 # grid.coef_dir: the same results packed for the TCP tool (lib/coefficients.R): one file per policy
-#   year holding every state and tag, and one with the baselines and US population weights, about
-#   4 MB in all, which the TCP tool decodes in the browser (building the US from the states). Set
-#   it instead of, or as well as, grid.final_dir; without final_dir no per-tag CSVs are written.
+#   year holding every state and tag, and one with the baselines and US population weights, which
+#   the TCP tool decodes in the browser (building the US from the states). Set it instead of, or as
+#   well as, grid.final_dir; without final_dir no per-tag CSVs are written.
+# grid.coef_target: compact (default, pack_compact_opts(), ~3.0 MB: 4 significant figures of the
+#   CSVs' values, as tcp-tool's test-coefficient-data.mjs checks, and every displayed number within
+#   one displayed digit; the fastest) or display
+#   (pack_display_compact_opts(), ~2.2 MB, ~2.5 s slower: every value the website shows within one
+#   displayed digit and every chart line within 0.25% of its height, as its check-packed-display.mjs
+#   checks).
+# grid.interp (default on) and grid.interp_levels (3 for display, 4 for compact): with only coef_dir
+#   set, the model runs at that many taxes per state (153 or 204 runs instead of 843; the no-tax
+#   tables are the baseline columns of any run) and every scenario is interpolated from them as a polynomial in the price change
+#   (interpolate_chunk()); every value is within 0.026% (3) or 0.0006% (4) of the model's
+#   (experiments/interp_lab.R checks this, e.g. after changing the model or its inputs). The
+#   per-tag and raw CSVs always come from exact runs.
 #
-# Scenario cache (grid.cache, default on; final files only): each representative's results are
-# saved under a key made from everything they depend on: the state's four input files (md5), the
-# initial price and total tax, the policy years, the model code and the population file. A later
+# Scenario cache (grid.cache, default off; final files only): each representative's results are
+# saved under a key made from everything they depend on: the state's model inputs (md5), the
+# initial price and total tax, the policy years, the model code (lib/tcp_fast.R, model_inputs.R,
+# us_results.R, cohort_kernel.cpp and compute_scenario() below) and the population file. A later
 # run with the same key reuses the saved results instead of running the model; any change to those
-# gives a new key, so the scenario is recomputed. Cache files live in
-# tools::R_user_dir("tcp_fast", "cache")/scenarios and are not removed automatically.
+# gives a new key, so the scenario is recomputed. It only helps when rerunning with the same inputs
+# and model code (e.g. after changing the output or packing code), and saves ~5 s of ~14 s; it
+# takes ~0.5 GB. Cache files live in tools::R_user_dir("tcp_fast", "cache")/scenarios/<code hash>;
+# entries from other versions of the model code are removed when the cache is used.
 #
 # usage: Rscript R-fast/run_tax_grid.R [--config=<config.yml>] [--<setting>=<value> ...]
 #   Settings come from R-fast/config.yml (see config.example.yml); a flag overrides one, e.g.
 #   --states=AK,CA --final-dir=/tmp/out --cache=off (an empty value, --final-dir=, unsets one).
-#   Settings: data-dir, prices, population-csv, final-dir, raw-dir, coef-dir, states, policy-years,
-#   ppp-targets, added-taxes, workers, chunk-size, kernel, link, cache, coef-hit-rate, coef-max-rel,
-#   coef-max-year.
-fast_dir <- dirname(normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1])))
+#   Settings: model-inputs, prices, population-csv, final-dir, raw-dir, coef-dir, states, policy-years,
+#   ppp-targets, added-taxes, workers, chunk-size, kernel, link, cache, interp, interp-levels,
+#   coef-hit-rate, coef-max-rel, coef-max-year.
+script <- normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1]))
+# The workers make many short-lived vectors, and with R's small default vector heap they collect
+# garbage very often. R reads the starting heap size (R_VSIZE) only at startup, so the script
+# restarts itself once with a larger one: ~0.5 s faster for the full grid. Set R_VSIZE to choose
+# another size.
+if (!nzchar(Sys.getenv("R_VSIZE"))) {
+  Sys.setenv(R_VSIZE = "512M")
+  quit(save = "no", status = system2(file.path(R.home("bin"), "Rscript"), shQuote(c(script, commandArgs(TRUE)))))
+}
+fast_dir <- dirname(script)
 source(file.path(fast_dir, "lib", "packages.R"))
-use_packages(c("Rcpp", "readr", "vroom", "usmap", "yaml", "jsonlite"))
-suppressMessages({ library(readr); library(parallel) })
-source(file.path(fast_dir, "lib", "config.R"))
-source(file.path(fast_dir, "lib", "tcp_fast.R"))
-source(file.path(fast_dir, "lib", "us_results.R"))
-source(file.path(fast_dir, "lib", "coefficients.R"))
+use_packages(c("Rcpp", "readr", "vroom", "usmap", "yaml", "jsonlite", "matrixStats"))
+suppressMessages(library(parallel))  # readr is loaded only when CSVs are written (readr::)
+source_compiled(file.path(fast_dir, "lib", "config.R"))
+source_compiled(file.path(fast_dir, "lib", "tcp_fast.R"))
+source_compiled(file.path(fast_dir, "lib", "model_inputs.R"))
+source_compiled(file.path(fast_dir, "lib", "us_results.R"))
+source_compiled(file.path(fast_dir, "lib", "coefficients.R"))
 
 settings <- read_settings(file.path(fast_dir, "config.yml"))
-data_dir <- normalizePath(settings$get("inputs", "data_dir", type = "path", required = TRUE))
-prices_csv <- settings$get("inputs", "prices", type = "path", required = TRUE)
+repo <- dirname(fast_dir)
+# The packed model inputs in this repo, or a folder holding state_inputs/ with the .RData files.
+model_inputs <- normalizePath(settings$get("inputs", "model_inputs", type = "path",
+                                           default = file.path(repo, "data", "model_inputs", "state_inputs.rds")), mustWork = TRUE)
+# Decoded once here (shared streams) so the forked workers share it.
+if (!dir.exists(model_inputs)) invisible(load_model_inputs(model_inputs))
+prices_csv <- settings$get("inputs", "prices", type = "path",
+                           default = file.path(repo, "data", "taxes", "cigarette_prices_by_state_2025.csv"))
 population_csv <- settings$get("inputs", "population_csv", type = "path")
 raw_dir <- settings$get("grid", "raw_dir", type = "path")
 final_dir <- settings$get("grid", "final_dir", type = "path")
@@ -60,25 +91,41 @@ if (is.null(raw_dir) && is.null(final_dir) && is.null(coef_dir)) {
 }
 # The TCP tool tables are needed for the per-tag CSVs and for the coefficients.
 need_final <- !is.null(final_dir) || !is.null(coef_dir)
-coef_opts <- modifyList(pack_default_opts, list(
-  hit_rate = settings$get("grid", "coef_hit_rate", type = "nums", default = pack_default_opts$hit_rate),
-  max_rel = settings$get("grid", "coef_max_rel", type = "nums", default = pack_default_opts$max_rel),
-  max_year = settings$get("grid", "coef_max_year", type = "int", default = pack_default_opts$max_year)))
+# Packing target: "display" (what the website shows: every displayed digit and chart line, see
+# pack_display_compact_opts()) or "compact" (4 significant figures of the CSVs' values).
+coef_target <- settings$get("grid", "coef_target", default = "compact")
+base_opts <- switch(coef_target, display = pack_display_compact_opts(), compact = pack_compact_opts(),
+                    stop("coef_target must be display or compact"))
+coef_opts <- modifyList(base_opts, list(
+  hit_rate = settings$get("grid", "coef_hit_rate", type = "nums", default = base_opts$hit_rate),
+  max_rel = settings$get("grid", "coef_max_rel", type = "nums", default = base_opts$max_rel),
+  max_year = settings$get("grid", "coef_max_year", type = "int", default = base_opts$max_year)))
 policy_years <- settings$get("grid", "policy_years", type = "ints", default = c(2026:2030, 2035, 2040))
 ppp_targets <- settings$get("grid", "ppp_targets", type = "nums", default = seq(8, 15, by = 0.5))
 added_taxes <- settings$get("grid", "added_taxes", type = "nums", default = c(0, 1, 1.5, 2, 2.5, 3))
 states_opt <- settings$get("grid", "states", type = "chrs", default = "all")
 # Throughput on a 6 performance + 6 efficiency core M3 Pro peaks at about 8 workers; more adds
 # memory contention without adding speed.
-workers <- settings$get("grid", "workers", type = "int", default = min(8, detectCores(), na.rm = TRUE))
+# Default: all cores but two, leaving the machine usable (10 on a 12-core M3 Pro: the full grid in
+# ~3.9 s; 12 saves only ~0.1 s more).
+workers <- settings$get("grid", "workers", type = "int", default = max(1L, detectCores() - 2L, na.rm = TRUE))
 coef_opts$workers <- workers
 chunk_size <- settings$get("grid", "chunk_size", type = "int", default = 0L)
 link_mode <- settings$get("grid", "link", default = "symlink")
 if (link_mode == "on") link_mode <- "hard"  # the old --link=on
 if (!link_mode %in% c("symlink", "hard", "off")) stop("link must be symlink, hard or off")
 # Raw mode always computes: the raw files are the reference the final files are checked against.
-use_cache <- settings$get("grid", "cache", type = "bool", default = TRUE) && is.null(raw_dir) && need_final
+use_cache <- settings$get("grid", "cache", type = "bool", default = FALSE) && is.null(raw_dir) && need_final
+# Packed-only runs (no per-tag or raw CSVs) run the model at no tax and interp_levels taxes per
+# state and fill in the grid from them (interpolate_chunk()); the CSVs always come from exact runs.
+# 3 levels keep every value within 0.026% of the model's (well inside the display target), 4 within
+# 0.0006% (the compact target's 4 significant figures).
+interp_levels <- settings$get("grid", "interp_levels", type = "int", default = if (coef_target == "display") 3L else 4L)
+use_interp <- settings$get("grid", "interp", type = "bool", default = TRUE) && interp_levels > 0 &&
+  is.null(raw_dir) && is.null(final_dir)
+if (use_interp) use_cache <- FALSE
 if (settings$get("grid", "kernel", type = "bool", default = TRUE)) load_kernel(file.path(fast_dir, "lib", "cohort_kernel.cpp"))
+pack_load_kernel(file.path(fast_dir, "lib", "pack_kernel.cpp"))
 value_cols <- list(deaths = c("deaths_avoided_males", "deaths_avoided_females"),
                    lyg = c("cLYG_males", "cLYG_females"),
                    results = c("males_baseline", "females_baseline", "males_policy", "females_policy",
@@ -125,31 +172,24 @@ text_hash <- function(s) {
   unname(tools::md5sum(f))
 }
 
-# Scenario cache keys: everything a representative's results depend on.
+# Scenario cache keys: everything a representative's results depend on. The model code's hash is
+# completed (with compute_scenario()) and the cache folder set once that function is defined.
 cache_root <- file.path(tools::R_user_dir("tcp_fast", "cache"), "scenarios")
-code_hash <- pop_hash <- state_hash <- NULL
+cache_dir <- code_hash <- pop_hash <- state_hash <- NULL
 if (use_cache) {
-  dir.create(cache_root, recursive = TRUE, showWarnings = FALSE)
-  code_files <- c(file.path(fast_dir, "run_tax_grid.R"),
-                  file.path(fast_dir, "lib", c("tcp_fast.R", "us_results.R", "cohort_kernel.cpp")))
-  code_hash <- text_hash(paste(unname(tools::md5sum(code_files)), collapse = " "))
+  code_files <- file.path(fast_dir, "lib", c("tcp_fast.R", "model_inputs.R", "us_results.R", "cohort_kernel.cpp"))
+  code_hash <- unname(tools::md5sum(code_files))
   pop_hash <- if (is.null(population_csv)) "none" else text_hash(unname(tools::md5sum(population_csv)))
-  state_files <- function(st) {
-    f <- abbr_to_fips(st)
-    file.path(data_dir, "state_inputs", c(file.path("mort_rates", paste0("p.mort_", f, ".RData")),
-                                          paste0("smk_", f, ".RData"), paste0("pop_", f, ".RData"),
-                                          paste0("le_", f, ".RData")))
-  }
   t0 <- Sys.time()
   state_hash <- setNames(unlist(mclapply(states, function(st) {
-    text_hash(paste(unname(tools::md5sum(state_files(st))), collapse = " "))
+    text_hash(state_inputs_hash(model_inputs, abbr_to_fips(st)))
   }, mc.cores = workers)), states)
   message(sprintf("input hashes: %.1fs", as.numeric(difftime(Sys.time(), t0, units = "secs"))))
 }
 scenario_key <- function(job) {
   total_tax <- max(0, job$ppp - job$initprice) + job$tax
   text_hash(paste(job$state, state_hash[[job$state]], sprintf("%.10f", job$initprice), sprintf("%.10f", total_tax),
-                  paste(policy_years, collapse = ","), code_hash, pop_hash, sep = "|"))
+                  paste(policy_years, collapse = ","), pop_hash, sep = "|"))
 }
 
 # Loaded before the workers fork so they share it.
@@ -184,8 +224,8 @@ format_final <- function(tab, type, py, fmt) {
                 header = paste(c("year", "age", "cohort", vc, "policy_year", "males_diff", "females_diff", "both_diff"),
                                collapse = ","))
     } else {
-      f <- list(rows = rows, pre = paste(l$year, l$cohort, sep = ","),
-                header = paste(c("year", "cohort", vc, "policy_year"), collapse = ","))
+      f <- list(rows = rows, pre = paste(l$year, l$age, l$cohort, sep = ","),
+                header = paste(c("year", "age", "cohort", vc, "policy_year"), collapse = ","))
     }
     f$post <- as.character(py)
     assign(key, f, envir = fmt)
@@ -237,7 +277,7 @@ compute_scenario <- function(job, cache) {
                                 startbc = startbc, endyear = endyear, policyYear = py,
                                 inidecay = 0.0, cesdecay = 0.2, iniagemod = 1, cesagemod = 1)
     tcp_tables_scenario(fipscode, te$m.initiation.effect, te$m.cessation.effect, py, cache$memo,
-                        data_dir = data_dir)
+                        data_dir = model_inputs)
   })
   types <- setNames(nm = names(value_cols))
   if (is.null(cache$labels)) {
@@ -263,13 +303,26 @@ compute_scenario <- function(job, cache) {
   list(raw = raw, final = tables, part = part)
 }
 
+if (use_cache) {
+  # Results are kept per version of the model code; other versions' entries (and loose files from
+  # before this layout) can never be read again, so they are removed.
+  code_hash <- text_hash(c(code_hash, deparse(compute_scenario), deparse(value_cols)))
+  cache_dir <- file.path(cache_root, code_hash)
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  stale <- setdiff(list.files(cache_root, full.names = TRUE), cache_dir)
+  if (length(stale)) {
+    unlink(stale, recursive = TRUE)
+    message(sprintf("scenario cache: removed %d entries from other model code versions", length(stale)))
+  }
+}
+
 # Writes one representative's files, from the cache when its key matches. Returns its US inputs
 # (part) and whether it was a cache hit.
 run_scenario <- function(job, cache) {
   cache_file <- NULL
   saved <- NULL
   if (use_cache) {
-    cache_file <- file.path(cache_root, paste0(scenario_key(job), ".rds"))
+    cache_file <- file.path(cache_dir, paste0(scenario_key(job), ".rds"))
     if (file.exists(cache_file)) saved <- readRDS(cache_file)
   }
   hit <- !is.null(saved)
@@ -284,7 +337,7 @@ run_scenario <- function(job, cache) {
   }
   if (!is.null(raw_dir)) {
     for (k in names(saved$raw)) {
-      write_csv(saved$raw[[k]], file.path(raw_dir, paste0(job$state, "_", k, "_", rep_tag(job), ".csv")), num_threads = 1)
+      readr::write_csv(saved$raw[[k]], file.path(raw_dir, paste0(job$state, "_", k, "_", rep_tag(job), ".csv")), num_threads = 1)
     }
   }
   if (!is.null(final_dir)) {
@@ -295,6 +348,46 @@ run_scenario <- function(job, cache) {
        labels = if (!is.null(saved$final)) lapply(saved$final, `[[`, "labels"))
 }
 
+# All of a state's representatives' tables from interp_levels model runs (plus no tax, from their
+# baselines). The tax enters the
+# model only through the arc price change p = tax / (initprice + tax / 2) (tax_effectCalculation()),
+# and every output is a smooth function of p: the runs are at p = 0 and interp_levels
+# Chebyshev-Lobatto points up to the state's largest p, and each representative gets the degree
+# interp_levels polynomial in p through them. With 4 levels every value of every table, state and
+# policy year (2025 inputs) is within 0.0006% of the model's own (experiments/interp_lab.R).
+interpolate_chunk <- function(chunk, cache) {
+  ip <- chunk[[1]]$initprice
+  total <- vapply(chunk, function(j) max(0, j$ppp - j$initprice) + j$tax, numeric(1))
+  p <- total / (ip + total / 2)
+  pmax <- max(p)
+  n <- if (pmax > 0) interp_levels else 0L
+  pn <- c(0, pmax * (1 - cos(seq_len(n) * pi / n)) / 2)
+  run <- function(t) {
+    compute_scenario(list(state = chunk[[1]]$state, initprice = ip, ppp = ip, tax = t, tags = character(0)), cache)$final
+  }
+  # The p = 0 node is no policy: deaths avoided and life-years 0, policy prevalence = baseline,
+  # exactly what the model returns for it (checked for every state and policy year: identical
+  # files), so it is built from another node's baseline columns instead of run.
+  taxes <- pn * ip / (1 - pn / 2)
+  nodes <- if (n) c(list(NULL), lapply(taxes[-1], run)) else list(run(0))
+  if (n) {
+    nodes[[1]] <- lapply(nodes[[2]], function(tab) {
+      v <- tab$values
+      pol <- grep("_policy$", colnames(v), value = TRUE)
+      if (length(pol)) v[, pol] <- v[, sub("_policy$", "_baseline", pol)] else v[] <- 0
+      list(labels = tab$labels, values = v)
+    })
+  }
+  W <- if (n) outer(p / pmax, 0:n, `^`) %*% solve(outer(pn / pmax, 0:n, `^`)) else matrix(1, length(p), 1)
+  lapply(seq_along(chunk), function(j) {
+    lapply(setNames(nm = names(nodes[[1]])), function(k) {
+      v <- nodes[[1]][[k]]$values * W[j, 1]
+      for (i in seq_along(nodes)[-1]) v <- v + nodes[[i]][[k]]$values * W[j, i]
+      list(labels = nodes[[1]][[k]]$labels, values = v)
+    })
+  })
+}
+
 # One state's packed fit (pack_area() in lib/coefficients.R) from all its representatives' tables
 # (one per job): per policy year and table, the CSV key columns and each job's value columns as the
 # CSV files hold them.
@@ -302,7 +395,15 @@ pack_state_tables <- function(st, chunk, finals) {
   tags <- unlist(lapply(chunk, `[[`, "tags"))
   job <- rep(seq_along(chunk), lengths(lapply(chunk, `[[`, "tags")))
   o <- order(tags, method = "radix")
+  diff_of <- c(males_diff = "males", females_diff = "females", both_diff = "both")
   csv_values <- function(k, v) {
+    if (pack_has_kernel()) {  # the same values in one pass (pack_kernel.cpp, R's own fprec())
+      d <- if (k == "results") diff_of else character(0)
+      # sprintf, not paste0: paste0(character(0), "_x") is "_x".
+      out <- .pack_kernel$pack_signif_diff_cpp(v, match(sprintf("%s_baseline", d), colnames(v)), match(sprintf("%s_policy", d), colnames(v)), 6)
+      dimnames(out) <- list(rownames(v), c(colnames(v), names(d)))
+      return(out)
+    }
     if (k == "results") {
       v <- cbind(v, males_diff = v[, "males_baseline"] - v[, "males_policy"],
                  females_diff = v[, "females_baseline"] - v[, "females_policy"],
@@ -342,15 +443,35 @@ message(sprintf("%d states, %d scenarios x %d policy years, %d chunks, %d worker
                 length(states), length(jobs), length(policy_years), length(chunks), workers,
                 if (use_kernel()) "compiled kernel" else "R implementation",
                 if (use_cache) "on" else "off", link_mode))
+# The worker functions compiled here, once, rather than by the JIT in every forked worker (the lib
+# files are already compiled: source_compiled()).
+for (f in c("compute_scenario", "run_scenario", "interpolate_chunk", "pack_state_tables")) assign(f, compiler::cmpfun(get(f)))
 t_start <- Sys.time()
-res <- mclapply(chunks, function(chunk) {
+# Persistent forked workers handed one chunk at a time (load balanced). Unlike
+# mclapply(mc.preschedule = FALSE), which forks a new process per chunk, a worker reuses its
+# memory from chunk to chunk: ~4x fewer page faults and ~1.5 s faster for the full grid.
+run_chunks <- function(chunks, f) {
+  if (workers <= 1 || .Platform$OS.type != "unix") return(lapply(chunks, function(ch) try(f(ch), silent = TRUE)))
+  cl <- parallel::makeForkCluster(min(workers, length(chunks)))
+  on.exit(parallel::stopCluster(cl))
+  parallel::parLapplyLB(cl, chunks, function(ch) try(f(ch), silent = TRUE), chunk.size = 1)
+}
+res <- run_chunks(chunks, function(chunk) {
   t0 <- Sys.time()
   cache <- new.env()
   parts <- list()
   layout <- NULL
   hits <- 0
   finals <- list()
-  for (job in chunk) {
+  runs <- length(chunk)
+  if (use_interp) {
+    finals <- interpolate_chunk(chunk, cache)
+    runs <- if (all(vapply(chunk, function(j) max(0, j$ppp - j$initprice) + j$tax, 0) == 0)) 1L else interp_levels
+    chunk_jobs <- list()
+  } else {
+    chunk_jobs <- chunk
+  }
+  for (job in chunk_jobs) {
     r <- run_scenario(job, cache)
     hits <- hits + r$hit
     if (!is.null(coef_dir)) finals[[length(finals) + 1]] <- r$final
@@ -361,9 +482,9 @@ res <- mclapply(chunks, function(chunk) {
     parts[[length(parts) + 1]] <- p
   }
   pack <- if (!is.null(coef_dir)) pack_state_tables(chunk[[1]]$state, chunk, finals)
-  list(n = length(chunk), secs = as.numeric(difftime(Sys.time(), t0, units = "secs")),
+  list(n = length(chunk), runs = runs, secs = as.numeric(difftime(Sys.time(), t0, units = "secs")),
        parts = parts, layout = layout, hits = hits, pack = pack)
-}, mc.cores = workers, mc.preschedule = FALSE)
+})
 
 failed <- vapply(res, function(r) inherits(r, "try-error") || is.null(r), logical(1))
 if (any(failed)) {
@@ -373,10 +494,11 @@ if (any(failed)) {
 wall <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
 busy <- sum(sapply(res, `[[`, "secs"))
 packs <- Filter(Negate(is.null), lapply(res, `[[`, "pack"))
-message(sprintf("model + state files: %d scenarios in %.1fs wall, %.1f worker-seconds (%.2fs per scenario per worker), %.1f scenarios/s, %d from cache",
-                length(jobs), wall, busy, busy / length(jobs), length(jobs) / wall, sum(sapply(res, `[[`, "hits"))))
+message(sprintf("model + state files: %d scenarios (%d model runs%s) in %.1fs wall, %.1f worker-seconds, %.1f scenarios/s, %d from cache",
+                length(jobs), sum(sapply(res, `[[`, "runs")), if (use_interp) sprintf(", %d tax levels per state", interp_levels) else "",
+                wall, busy, length(jobs) / wall, sum(sapply(res, `[[`, "hits"))))
 
-if (need_final) {
+if (!is.null(final_dir)) {
   # US files, from the workers' returned values: deaths and lyg are the state tables added in
   # sorted state order with missing values counting as 0 (DataFrame.add(fill_value = 0) in
   # processing.ipynb); results are population weighted as update_us_results.py does.
