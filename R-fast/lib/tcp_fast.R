@@ -784,8 +784,49 @@ tcp_values <- function(m, M, F) {
        results = list(labels = m$labels$results, values = res))
 }
 
-# The scenario-independent part of tcp_tables() for one state and policy year.
+# The scenario-independent part of tcp_tables() for one state and policy year: the row layout
+# (tcp_rows(), the same for every state) and the state's baseline values in it.
 tcp_layout <- function(p, policyyear, s_cohorts) {
+  r <- tcp_rows(p, policyyear, s_cohorts)
+  base <- list()
+  for (g in c("M", "F")) {
+    b <- p[[if (g == "M") "male_base_mort_obj" else "female_base_mort_obj"]]
+    for (what in c("SAD", "YLL")) {
+      base[[paste0(g, "_", what, "_AC")]] <- b[[paste0("m_", what, "_AC")]][, r$coh_keep, drop = FALSE]
+      base[[paste0(g, "_", what, "year")]] <- as.numeric(b[[paste0("v_", what, "year")]])[r$all_ord]
+      base[[paste0(g, "_", what, "grp")]] <- unname(b[[paste0("m_", what, "grp")]])[r$all_ord, , drop = FALSE]
+    }
+  }
+
+  # results: baseline prevalence for the (year, cohort) cells, then the age groups by year
+  mb <- p$male_base_prev_obj; fb <- p$female_base_prev_obj
+  Ms <- mb$m_smokersAP[r$cell]; Mp <- mb$m_popAP[r$cell]
+  Fs <- fb$m_smokersAP[r$cell]; Fp <- fb$m_popAP[r$cell]
+  safe_rate <- function(n, d) ifelse(d > 0, n / d, 0)
+  cs <- function(x, rows) colSums(x[rows, r$col_of, drop = FALSE])
+  grp <- lapply(r$group_rows, function(rows) {
+    Ms_b <- cs(mb$m_smokersAP, rows); Mp_b <- cs(mb$m_popAP, rows)
+    Fs_b <- cs(fb$m_smokersAP, rows); Fp_b <- cs(fb$m_popAP, rows)
+    cbind(safe_rate(Ms_b, Mp_b), safe_rate(Fs_b, Fp_b), safe_rate(Ms_b + Fs_b, Mp_b + Fp_b))
+  })
+  base$results <- rbind(cbind(Ms / Mp, Fs / Fp, (Ms + Fs) / (Mp + Fp)),
+                        do.call(rbind, grp)[r$group_ord, , drop = FALSE])[r$results_ord, , drop = FALSE]
+  c(r[c("coh_keep", "long_keep", "all_ord", "all_keep", "col_of", "cell", "group_rows", "group_ord",
+        "results_ord", "keep", "labels")], list(base = base))
+}
+
+# The rows of tcp_tables() for one policy year: which cells and years each table reads, their order
+# and labels. They depend only on the policy year, the cohorts and the shape of the model's objects
+# (the same for every state), so they are computed once per process and policy year.
+.tcp_rows_memo <- new.env()
+tcp_rows <- function(p, policyyear, s_cohorts) {
+  shape <- list(policyyear, s_cohorts, p$endyear, colnames(p$male_base_mort_obj$m_SAD_AC),
+                names(p$male_base_mort_obj$v_SADyear), colnames(p$male_base_prev_obj$m_popAP),
+                nrow(p$male_base_prev_obj$m_popAP))
+  key <- as.character(policyyear)
+  hit <- .tcp_rows_memo[[key]]
+  if (!is.null(hit) && identical(hit$shape, shape)) return(hit$rows)
+
   coh_keep <- as.character(s_cohorts)
   coh_keep <- coh_keep[coh_keep %in% colnames(p$male_base_mort_obj$m_SAD_AC)]
   if (length(coh_keep) == 0) stop("None of s_cohorts exist in the AC matrices.")
@@ -804,18 +845,9 @@ tcp_layout <- function(p, policyyear, s_cohorts) {
                             age = c(as.character(long_age[long_keep]), rep(tcp_agegroups, each = sum(all_keep))),
                             cohort = c(rep(coh_keep, each = 100)[long_keep], rep("ALL", ng * sum(all_keep))),
                             policy_year = policyyear, stringsAsFactors = FALSE)
-  base <- list()
-  for (g in c("M", "F")) {
-    b <- p[[if (g == "M") "male_base_mort_obj" else "female_base_mort_obj"]]
-    for (what in c("SAD", "YLL")) {
-      base[[paste0(g, "_", what, "_AC")]] <- b[[paste0("m_", what, "_AC")]][, coh_keep, drop = FALSE]
-      base[[paste0(g, "_", what, "year")]] <- as.numeric(b[[paste0("v_", what, "year")]])[all_ord]
-      base[[paste0(g, "_", what, "grp")]] <- unname(b[[paste0("m_", what, "grp")]])[all_ord, , drop = FALSE]
-    }
-  }
 
   # results rows: (year, cohort) cells, then age groups by year, sorted as tcp_results() sorts
-  mb <- p$male_base_prev_obj; fb <- p$female_base_prev_obj
+  mb <- p$male_base_prev_obj
   yrs <- policyyear:p$endyear
   col_of <- match(as.character(yrs), colnames(mb$m_popAP))
   if (anyNA(col_of)) stop("Year ", yrs[is.na(col_of)][1], " not found in AP matrices.")
@@ -840,28 +872,18 @@ tcp_layout <- function(p, policyyear, s_cohorts) {
   res_labels <- res_labels[results_ord, ]
   rownames(res_labels) <- NULL
 
-  Ms <- mb$m_smokersAP[cell]; Mp <- mb$m_popAP[cell]
-  Fs <- fb$m_smokersAP[cell]; Fp <- fb$m_popAP[cell]
-  safe_rate <- function(n, d) ifelse(d > 0, n / d, 0)
-  cs <- function(x, rows) colSums(x[rows, col_of, drop = FALSE])
-  grp <- lapply(group_rows, function(rows) {
-    Ms_b <- cs(mb$m_smokersAP, rows); Mp_b <- cs(mb$m_popAP, rows)
-    Fs_b <- cs(fb$m_smokersAP, rows); Fp_b <- cs(fb$m_popAP, rows)
-    cbind(safe_rate(Ms_b, Mp_b), safe_rate(Fs_b, Fp_b), safe_rate(Ms_b + Fs_b, Mp_b + Fp_b))
-  })
-  base$results <- rbind(cbind(Ms / Mp, Fs / Fp, (Ms + Fs) / (Mp + Fp)),
-                        do.call(rbind, grp)[group_ord, , drop = FALSE])[results_ord, , drop = FALSE]
-
   # The same cells as integer positions, for tcp_kernel(keep = ...).
   group_lo <- vapply(group_rows, min, numeric(1)); group_hi <- vapply(group_rows, max, numeric(1))
   stopifnot(all(lengths(group_rows) == group_hi - group_lo + 1))
   keep <- list(cell = as.integer(cell), col = as.integer(col_of), grp_lo = as.integer(group_lo),
                grp_hi = as.integer(group_hi), coh = match(coh_keep, colnames(p$male_base_mort_obj$m_SAD_AC)))
 
-  list(coh_keep = coh_keep, long_keep = long_keep, all_ord = all_ord, all_keep = all_keep,
-       col_of = col_of, cell = cell, group_rows = group_rows, group_ord = group_ord,
-       results_ord = results_ord, base = base, keep = keep,
-       labels = list(deaths = mort_labels, lyg = mort_labels, results = res_labels))
+  rows <- list(coh_keep = coh_keep, long_keep = long_keep, all_ord = all_ord, all_keep = all_keep,
+               col_of = col_of, cell = cell, group_rows = group_rows, group_ord = group_ord,
+               results_ord = results_ord, keep = keep,
+               labels = list(deaths = mort_labels, lyg = mort_labels, results = res_labels))
+  assign(key, list(shape = shape, rows = rows), envir = .tcp_rows_memo)
+  rows
 }
 
 # A tcp_tables() table as the data frame generate_TCPoutput() returns (policy_year last).
@@ -904,8 +926,11 @@ tax_effectCalculation <- function(initprice, tax,
 
 
 # Byte-compile this file's functions now (R would otherwise compile each on first use), so forked
-# workers inherit them compiled instead of each compiling them again.
-for (.f in c(lsf.str(environment(), all.names = TRUE))) {
-  assign(.f, compiler::cmpfun(get(.f, envir = environment(), inherits = FALSE)), envir = environment())
+# workers inherit them compiled instead of each compiling them again. Loaded from a compiled file
+# (source_compiled() in packages.R) they already are.
+if (!any(grepl("^<bytecode", utils::capture.output(print(tax_effectCalculation))))) {
+  for (.f in c(lsf.str(environment(), all.names = TRUE))) {
+    assign(.f, compiler::cmpfun(get(.f, envir = environment(), inherits = FALSE)), envir = environment())
+  }
+  rm(.f)
 }
-rm(.f)

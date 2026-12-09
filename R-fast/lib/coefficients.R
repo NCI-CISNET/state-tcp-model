@@ -150,6 +150,7 @@ pack_f32 <- function(x) {
 
 # Integers as zigzag LEB128 varints.
 pack_varints <- function(x) {
+  if (exists("pack_varints_cpp", envir = .pack_kernel, inherits = FALSE)) return(.pack_kernel$pack_varints_cpp(as.numeric(x)))
   x <- as.numeric(x)
   n <- length(x)
   if (!n) return(raw(0))
@@ -172,6 +173,10 @@ pack_varints <- function(x) {
 # `order`-th differences within each run of equal `seg`, with zeros before each run's start (the
 # reader undoes them with running sums per run).
 pack_diff <- function(x, seg, order = 2) {
+  if (exists("pack_diff_cpp", envir = .pack_kernel, inherits = FALSE) && length(seg) == length(x) &&
+      (is.integer(seg) || is.logical(seg) || is.numeric(seg) && all(seg == round(seg), na.rm = TRUE))) {
+    return(.pack_kernel$pack_diff_cpp(as.numeric(x), as.integer(seg), as.integer(order)))
+  }
   x <- as.numeric(x)
   n <- length(x)
   if (!n) return(x)
@@ -272,7 +277,9 @@ pack_layout_compute <- function(lab, max_year) {
   within <- seq_along(seg) - match(seg, seg)
   if (any(year[canon] != series$y0[seg] + within)) stop("table rows are not consecutive years within each series")
   list(keep = keep, canon = canon, pos = pos, seg = seg, series = series, has_age = has_age,
-       has_policy_year = !is.null(lab$policy_year))
+       has_policy_year = !is.null(lab$policy_year),
+       # Each series' positions in series order (what which(seg == id) gives).
+       seg_index = unname(split(seq_along(seg), factor(seg, levels = seq_len(nrow(series))))))
 }
 
 # Fits one table. X: [values x jobs], each fitted column's series-order rows stacked. Rows are
@@ -285,6 +292,16 @@ pack_layout_compute <- function(lab, max_year) {
 # series id per row) for that scenario: invisible on its chart, and 4 significant figures for any
 # value above a tenth of the series' largest.
 pack_fit <- function(X, opts, atol = 0, seg = NULL, correct = FALSE) {
+  # The compact targets (no family floor, zero snapping, patches or corrections) in C++.
+  if (exists("pack_fit_cpp", envir = .pack_kernel, inherits = FALSE) && !correct && !is.null(seg) && length(X) &&
+      all(opts$family_floor == 0) && opts$zero_floor == 0 && opts$strict == 0) {
+    storage.mode(X) <- "double"
+    seg <- as.integer(seg)
+    ss <- if (identical(opts$scale_by, "series")) as.integer(if (is.null(opts$scale_seg)) seg else opts$scale_seg) else integer(0)
+    f <- .pack_kernel$pack_fit_cpp(X, as.double(atol), seg, ss, length(ss) > 0, opts$rel_tol, opts$hit_rate, opts$max_rel,
+                                   opts$series_floor, opts$q_scale, opts$q_coef, isTRUE(opts$job_first))
+    return(c(f[c("live", "e", "C", "V", "rank", "accuracy", "q_coef")], list(patches = NULL, corr = NULL, R = f$R)))
+  }
   atol0 <- atol
   noise <- pack_noise * max(abs(X), 0)
   big <- abs(X) > noise
@@ -574,14 +591,27 @@ pack_stored_atol <- function(u, spec) {
 # Union of rows (key columns without policy_year) over several labels/values sets; NULL when a row
 # has different values in different sets.
 pack_union <- function(labels_list, values_list) {
-  lab <- do.call(rbind, labels_list)
+  ix <- pack_union_index(labels_list)
   val <- do.call(rbind, values_list)
+  u <- val[ix$first, , drop = FALSE]
+  d <- abs(val - u[ix$of, , drop = FALSE])
+  if (any(d > 1e-9 * pmax(abs(val), 1e-300), na.rm = TRUE)) return(NULL)
+  list(labels = ix$labels, values = u)
+}
+
+# pack_union()'s rows: each row's first occurrence and the union's labels. Labels only, the same for
+# every area: memoised per process (looked up by identical() labels).
+.pack_union_memo <- new.env()
+pack_union_index <- function(labels_list) {
+  for (m in .pack_union_memo$items) if (identical(m$labs, labels_list)) return(m$ix)
+  lab <- do.call(rbind, labels_list)
   key <- do.call(paste, c(lab, sep = "\r"))
   first <- !duplicated(key)
-  u <- val[first, , drop = FALSE]
-  d <- abs(val - u[match(key, key[first]), , drop = FALSE])
-  if (any(d > 1e-9 * pmax(abs(val), 1e-300), na.rm = TRUE)) return(NULL)
-  list(labels = lab[first, , drop = FALSE], values = u)
+  ix <- list(first = first, of = match(key, key[first]), labels = lab[first, , drop = FALSE])
+  items <- .pack_union_memo$items
+  if (length(items) >= 16) items <- items[-1]
+  .pack_union_memo$items <- c(items, list(list(labs = labels_list, ix = ix)))
+  ix
 }
 
 # Derived rows (format 5). Some rows follow from others, so the reader computes them instead of
@@ -610,58 +640,89 @@ pack_le_pair <- function(tabs) {
 # static values are stored: list(labels (year, [age,] cohort), values (matrix, columns "le:<col>"),
 # key ("cohort|year")). NULL when there are no cohort rows.
 pack_le_static <- function(tables, pair, opts) {
-  parts <- list()
-  has_age <- FALSE
-  for (g in names(tables)) {
-    L <- tables[[g]][[pair$to]]
-    D <- tables[[g]][[pair$from]]
-    has_age <- !is.null(L$labels$age)
-    py <- if (is.null(L$labels$policy_year)) "" else L$labels$policy_year
-    pyd <- if (is.null(D$labels$policy_year)) "" else D$labels$policy_year
-    yr <- as.integer(L$labels$year)
-    coh <- suppressWarnings(as.integer(L$labels$cohort))
-    kd <- paste(D$labels$cohort, D$labels$year, pyd)
-    m <- match(paste(L$labels$cohort, yr, py), kd)
-    rows <- which(!is.na(coh) & !is.na(m) & yr <= opts$max_year)
-    if (!length(rows)) next
-    pl <- match(paste(L$labels$cohort, yr - 1L, py), paste(L$labels$cohort, yr, py))[rows]
-    pd <- match(paste(L$labels$cohort, yr - 1L, py), kd)[rows]
-    for (col in names(pair$columns)) {
-      dcol <- pair$columns[[col]]
-      step <- function(v, r, prev, cc) v[r, cc] - ifelse(is.na(prev), 0, v[pmax(1L, prev), cc])
-      dd <- matrix(vapply(D$values, function(v) step(v, m[rows], pd, dcol), numeric(length(rows))), length(rows))
-      dl <- matrix(vapply(L$values, function(v) step(v, rows, pl, col), numeric(length(rows))), length(rows))
+  ix <- pack_le_index(tables, pair, opts$max_year)
+  if (is.null(ix)) return(NULL)
+  # Per column: every group's ratio ΔLYG / ΔDA at each cohort row, taken from the scenario with the
+  # largest |ΔDA|, then per (cohort, year) the group with the largest |ΔDA| (the first on ties).
+  vals <- vapply(names(pair$columns), function(col) {
+    dcol <- pair$columns[[col]]
+    a <- numeric(0)
+    r <- numeric(0)
+    for (gi in ix$groups) {
+      g <- ix$per_group[[gi]]
+      L <- tables[[g$name]][[pair$to]]
+      D <- tables[[g$name]][[pair$from]]
+      step <- function(v, rr, prev, cc) v[rr, cc] - ifelse(is.na(prev), 0, v[pmax(1L, prev), cc])
+      dd <- matrix(vapply(D$values, function(v) step(v, g$m_rows, g$pd, dcol), numeric(length(g$rows))), length(g$rows))
+      dl <- matrix(vapply(L$values, function(v) step(v, g$rows, g$pl, col), numeric(length(g$rows))), length(g$rows))
       dd[is.na(dd)] <- 0
       dl[is.na(dl)] <- 0
       j <- max.col(abs(dd), ties.method = "first")
-      ij <- cbind(seq_along(rows), j)
-      a <- abs(dd[ij])
-      parts[[length(parts) + 1]] <- list(cohort = L$labels$cohort[rows], year = yr[rows], col = rep(col, length(rows)), a = a,
-                                         r = ifelse(a > 0, dl[ij] / dd[ij], 0))
+      ij <- cbind(seq_along(g$rows), j)
+      aa <- abs(dd[ij])
+      a <- c(a, aa)
+      r <- c(r, ifelse(aa > 0, dl[ij] / dd[ij], 0))
     }
-  }
-  if (!length(parts)) return(NULL)
-  # Bound once (rbind() of data frames in the loop was most of this function's time).
-  acc <- data.frame(lapply(setNames(nm = names(parts[[1]])), function(k) unlist(lapply(parts, `[[`, k), use.names = FALSE)),
-                    stringsAsFactors = FALSE)
-  acc <- acc[order(-acc$a), , drop = FALSE]
-  acc <- acc[!duplicated(acc[c("cohort", "year", "col")]), , drop = FALSE]
-  keys <- unique(acc[c("cohort", "year")])
-  keys <- keys[order(keys$cohort, keys$year), , drop = FALSE]
-  key <- paste(keys$cohort, keys$year, sep = "|")
-  vals <- vapply(names(pair$columns), function(col) {
-    s <- acc[acc$col == col, , drop = FALSE]
-    s$r[match(key, paste(s$cohort, s$year, sep = "|"))]
-  }, numeric(nrow(keys)))
-  vals <- matrix(vals, nrow(keys))
+    o <- order(-a)
+    first <- !duplicated(ix$key_of[o])
+    out <- rep(NA_real_, length(ix$key))
+    out[ix$key_of[o][first]] <- r[o][first]
+    out
+  }, numeric(length(ix$key)))
+  vals <- matrix(vals, length(ix$key))
   vals[is.na(vals)] <- 0
   q <- opts$q_fine
   vals <- ifelse(vals == 0, 0, sign(vals) * 2^(round(log2(abs(vals)) / q) * q))
   colnames(vals) <- paste0("le:", names(pair$columns))
-  labels <- data.frame(year = as.character(keys$year), stringsAsFactors = FALSE)
-  if (has_age) labels$age <- as.character(keys$year - as.integer(keys$cohort))
-  labels$cohort <- keys$cohort
-  list(labels = labels, values = vals, key = key)
+  list(labels = ix$labels, values = vals, key = ix$key)
+}
+
+# The label matching of pack_le_static(): which life-years rows pair with which deaths rows (and
+# their previous years), and each row's (cohort, year) key. It depends only on the labels, which are
+# the same for every area, so it is memoised per process (looked up by identical() labels).
+.pack_le_memo <- new.env()
+pack_le_index <- function(tables, pair, max_year) {
+  labs <- lapply(names(tables), function(g) list(L = tables[[g]][[pair$to]]$labels, D = tables[[g]][[pair$from]]$labels))
+  for (m in .pack_le_memo$items) {
+    if (m$max_year == max_year && identical(m$names, names(tables)) && identical(m$labs, labs)) return(m$ix)
+  }
+  per_group <- list()
+  has_age <- FALSE
+  coh_all <- character(0)
+  yr_all <- integer(0)
+  for (g in names(tables)) {
+    L <- labs[[match(g, names(tables))]]$L
+    D <- labs[[match(g, names(tables))]]$D
+    has_age <- !is.null(L$age)
+    py <- if (is.null(L$policy_year)) "" else L$policy_year
+    pyd <- if (is.null(D$policy_year)) "" else D$policy_year
+    yr <- as.integer(L$year)
+    coh <- suppressWarnings(as.integer(L$cohort))
+    kd <- paste(D$cohort, D$year, pyd)
+    m <- match(paste(L$cohort, yr, py), kd)
+    rows <- which(!is.na(coh) & !is.na(m) & yr <= max_year)
+    if (!length(rows)) next
+    pl <- match(paste(L$cohort, yr - 1L, py), paste(L$cohort, yr, py))[rows]
+    pd <- match(paste(L$cohort, yr - 1L, py), kd)[rows]
+    per_group[[length(per_group) + 1]] <- list(name = g, rows = rows, m_rows = m[rows], pl = pl, pd = pd)
+    coh_all <- c(coh_all, L$cohort[rows])
+    yr_all <- c(yr_all, yr[rows])
+  }
+  ix <- NULL
+  if (length(per_group)) {
+    keys <- unique(data.frame(cohort = coh_all, year = yr_all, stringsAsFactors = FALSE))
+    keys <- keys[order(keys$cohort, keys$year), , drop = FALSE]
+    key <- paste(keys$cohort, keys$year, sep = "|")
+    labels <- data.frame(year = as.character(keys$year), stringsAsFactors = FALSE)
+    if (has_age) labels$age <- as.character(keys$year - as.integer(keys$cohort))
+    labels$cohort <- keys$cohort
+    ix <- list(groups = seq_along(per_group), per_group = per_group, key = key, labels = labels,
+               key_of = match(paste(coh_all, yr_all, sep = "|"), key))
+  }
+  items <- .pack_le_memo$items
+  if (length(items) >= 16) items <- items[-1]
+  .pack_le_memo$items <- c(items, list(list(max_year = max_year, names = names(tables), labs = labs, ix = ix)))
+  ix
 }
 
 # A layout without some series (1-based ids of lay$series): the rows that are fitted.
@@ -679,7 +740,7 @@ pack_derive_candidates <- function(t, tab, lay, fitted, opts, pair, le, gfits) {
   if (isFALSE(opts$derive) || !length(fitted)) return(list())
   sr <- lay$series
   out <- list()
-  rows_of <- function(id) lay$keep[lay$canon[lay$seg == id]]
+  rows_of <- function(id) lay$keep[lay$canon[lay$seg_index[[id]]]]
   if (all(grepl(opts$correct_cols, fitted))) {
     for (whole in names(pack_sum_parts)) for (s in which(sr$cohort == "ALL" & sr$age %in% whole)) {
       parts <- vapply(pack_sum_parts[[whole]], function(a) {
@@ -730,6 +791,23 @@ pack_score <- function(R, X, atol, seg, opts) {
   c(hits = sum(rel <= opts$rel_tol), n = length(X), max_rel = max(0, rel[meaningful]))
 }
 
+# One derived series (d, see pack_derive_candidates()) of fitted column c, as the reader computes it
+# (tcp-tool coefficientData.js fittedColumns()), from full: the table's decoded values (fitted
+# columns stacked, each the layout's rows in series order; columns: jobs). A sum adds its parts in
+# order; life-years accumulate the deaths table's (from: list(full, layout, fitted)) yearly change
+# times the never-smoker life expectancy (le).
+pack_derived_values <- function(d, c, full, lay, fitted, from, le, pair) {
+  N <- length(lay$canon)
+  ix <- lay$seg_index[[d$s]]
+  if (d$rule == "sum") return(Reduce(`+`, lapply(d$parts, function(p) full[(c - 1) * N + lay$seg_index[[p]], , drop = FALSE])))
+  Nd <- length(from$layout$canon)
+  dc <- match(pair$columns[[fitted[c]]], from$fitted)
+  D <- from$full[(dc - 1) * Nd + from$layout$seg_index[[d$from]], , drop = FALSE]
+  le_rows <- match(paste(lay$series$cohort[d$s], lay$series$y0[d$s] + seq_along(ix) - 1L, sep = "|"), le$key)
+  leq <- le$values[le_rows, paste0("le:", fitted[c])]
+  matrix(apply(rbind(D[1, , drop = FALSE], diff(D)) * leq, 2, cumsum), length(ix))
+}
+
 # Fits one table of one group with some series derived (der, see pack_derive_candidates()), and
 # checks the derived rows on the decoded values. Returns list(ok, fit); fit$full holds the decoded
 # values of every row (columns stacked, series order) for later tables' derivations.
@@ -738,7 +816,8 @@ pack_fit_table <- function(tab, lay, fitted, spec, opts, der, gfits, le, pair, t
   sub <- pack_sublayout(lay, drop)
   nf <- length(sub$canon)
   N <- length(lay$canon)
-  stored <- lapply(tab$values, function(v) pack_stored(v, spec)[lay$keep[lay$canon], fitted, drop = FALSE])
+  kc <- lay$keep[lay$canon]
+  stored <- lapply(tab$values, function(v) pack_stored(v[kc, , drop = FALSE], spec)[, fitted, drop = FALSE])
   ulp <- if (!is.null(tab$ulp)) lapply(tab$ulp, function(u) pack_stored_atol(u, spec)[lay$keep[lay$canon], fitted, drop = FALSE])
   sub_rows <- if (is.null(sub$rows)) rep(TRUE, N) else sub$rows
   X <- vapply(stored, function(v) as.vector(v[sub_rows, , drop = FALSE]), numeric(nf * length(fitted)))
@@ -772,32 +851,25 @@ pack_fit_table <- function(tab, lay, fitted, spec, opts, der, gfits, le, pair, t
   acc <- fit$accuracy
   ok <- TRUE
   if (length(der)) {
-    Xd <- NULL
-    Rd <- NULL
-    Ad <- NULL
-    segd <- NULL
+    rs <- lay$seg_index
+    pieces <- list()
+    nd <- 0L
     for (d in der) {
-      ix <- which(lay$seg == d$s)
+      ix <- rs[[d$s]]
       for (c in seq_along(fitted)) {
-        if (d$rule == "sum") {
-          v <- Reduce(`+`, lapply(d$parts, function(p) full[(c - 1) * N + which(lay$seg == p), , drop = FALSE]))
-        } else {
-          g <- gfits[[pair$from]]
-          dc <- match(pair$columns[[fitted[c]]], g$fitted)
-          Nd <- length(g$layout$canon)
-          D <- g$full[(dc - 1) * Nd + which(g$layout$seg == d$from), , drop = FALSE]
-          leq <- le$values[match(paste(lay$series$cohort[d$s], lay$series$y0[d$s] + seq_along(ix) - 1L, sep = "|"), le$key),
-                           paste0("le:", fitted[c])]
-          v <- apply(rbind(D[1, , drop = FALSE], diff(D)) * leq, 2, cumsum)
-          v <- matrix(v, length(ix))
-        }
+        v <- pack_derived_values(d, c, full, lay, fitted, if (d$rule == "le") gfits[[pair$from]], le, pair)
         full[(c - 1) * N + ix, ] <- v
-        Rd <- rbind(Rd, v)
-        Xd <- rbind(Xd, do.call(cbind, lapply(stored, function(m) m[ix, c])))
-        Ad <- rbind(Ad, if (is.null(ulp)) matrix(0, length(ix), ncol(X)) else opts$ulp_tolerance * do.call(cbind, lapply(ulp, function(m) m[ix, c])))
-        segd <- c(segd, rep(length(segd) + 1L, length(ix)))
+        pieces[[length(pieces) + 1]] <- list(
+          R = v, X = do.call(cbind, lapply(stored, function(m) m[ix, c])),
+          A = if (is.null(ulp)) matrix(0, length(ix), ncol(X)) else opts$ulp_tolerance * do.call(cbind, lapply(ulp, function(m) m[ix, c])),
+          seg = rep(nd + 1L, length(ix)))
+        nd <- nd + length(ix)
       }
     }
+    Rd <- do.call(rbind, lapply(pieces, `[[`, "R"))
+    Xd <- do.call(rbind, lapply(pieces, `[[`, "X"))
+    Ad <- do.call(rbind, lapply(pieces, `[[`, "A"))
+    segd <- unlist(lapply(pieces, `[[`, "seg"), use.names = FALSE)
     Xd[is.na(Xd)] <- 0
     a <- pack_score(Rd, Xd, Ad, segd, opts)
     ok <- a[["hits"]] >= opts$hit_rate * a[["n"]] && a[["max_rel"]] <= opts$max_rel
@@ -865,9 +937,236 @@ pack_area <- function(tables, tags, tag_job, opts) {
       out$static[[t]] <- list(columns = colnames(le$values), labels = le$labels, values = le$values)
     }
   }
-  # Decoded values are only needed while fitting.
+  # Decoded values are only needed while fitting; the life expectancy pairing is kept for the
+  # display fixes (pack_fix_area()).
   for (g in groups) for (t in table_names) out$groups[[g]][[t]]$full <- NULL
+  out$pair <- pair
+  out$le <- le
   out$groups <- lapply(out$groups, function(x) x[names(tables[[1]])])
+  out
+}
+
+# ---- Display fixes ----
+# The website shows values as text: counts with abbreviateHero() (males, females and their sum),
+# prevalence (baseline, policy) to 0.1 and reductions (diff) to 0.01 percentage points. A fit is
+# within a small fraction of a displayed digit, but values near a rounding boundary can still show
+# another digit than the CSVs did. Fixes store those values as the CSV's own 6-significant-figure
+# decimal, which the reader parses to the double the CSV gave (tcp-tool coefficientData.js
+# applyFixes()), so every shown value has the CSV's text and its chart point the CSV's value.
+
+# A static value (common.gz) as the reader decodes it (pack_signed(), decodeSigned()).
+pack_decoded_signed <- function(x, q) ifelse(is.na(x) | x == 0, 0, sign(x) * 2^(round(log2(abs(x)) / q) * q))
+
+# A fitted table's stored rows for every job as the reader decodes them (storedColumns()): per row
+# sum_j c_j * (qCoef * v_j(job)), times 2^(e * qScale). Rows x jobs.
+pack_decode_stored <- function(f, q_scale) {
+  v <- matrix(0, length(f$live), f$jobs)
+  live <- which(f$live)
+  if (f$rank > 0 && length(live)) {
+    w <- f$q_coef * f$V
+    x <- outer(f$C[live, 1], w[, 1])
+    for (j in seq_len(f$rank)[-1]) x <- x + outer(f$C[live, j], w[, j])
+    v[live, ] <- x * 2^(f$e[live] * q_scale)
+  }
+  v
+}
+
+# Every row of a fitted table, stored and derived (fittedColumns()): fitted columns stacked, each
+# the layout's rows in series order; columns: jobs. dec: the group's tables decoded so far.
+pack_decode_full <- function(f, opts, dec, le, pair) {
+  lay <- f$layout
+  N <- length(lay$canon)
+  nf <- length(f$fit_layout$canon)
+  rows <- if (is.null(f$fit_layout$rows)) rep(TRUE, N) else f$fit_layout$rows
+  v <- pack_decode_stored(f, opts$q_scale)
+  full <- matrix(0, N * length(f$fitted), f$jobs)
+  for (c in seq_along(f$fitted)) full[(c - 1) * N + which(rows), ] <- v[(c - 1) * nf + seq_len(nf), , drop = FALSE]
+  for (d in f$derived) for (c in seq_along(f$fitted)) {
+    full[(c - 1) * N + lay$seg_index[[d$s]], ] <- pack_derived_values(d, c, full, lay, f$fitted, if (d$rule == "le") dec[[pair$from]], le, pair)
+  }
+  full
+}
+
+# A table's fixes as varints: values shared by every job first (count, then per value its position
+# as the gap from the previous, mantissa, exponent), then each job's the same way. A position is
+# column x rows + row (columns: fixColumns, rows: the layout's, in series order); the value is
+# mantissa x 10^exponent.
+pack_encode_fixes <- function(job, pos, value, jobs) {
+  txt <- sprintf("%.5e", value)
+  M <- as.numeric(sub("\\.", "", sub("e.*$", "", txt)))
+  E <- as.integer(sub("^.*e", "", txt)) - 5L
+  while (any(z <- M != 0 & M %% 10 == 0)) { M[z] <- M[z] / 10; E[z] <- E[z] + 1L }
+  E[M == 0] <- 0L
+  key <- paste(pos, M, E)
+  shared <- names(which(table(key) == jobs))
+  block <- function(i) {
+    o <- i[order(pos[i])]
+    c(length(o), rbind(diff(c(-1, pos[o])) - 1, M[o], E[o]))
+  }
+  all <- which(key %in% shared & job == 0L)
+  own <- !(key %in% shared)
+  pack_varints(c(block(all), unlist(lapply(seq_len(jobs) - 1L, function(j) block(which(own & job == j))))))
+}
+
+# The reader's value columns of one table of an area for every job (areaColumns()): fitted (full:
+# pack_decode_full()), static, and policy = baseline - diff. lab: the layout's rows' CSV keys.
+pack_area_columns <- function(area, t, f, full, lab, opts) {
+  N <- length(f$layout$canon)
+  cols <- list()
+  for (c in seq_along(f$fitted)) cols[[f$fitted[c]]] <- full[(c - 1) * N + seq_len(N), , drop = FALSE]
+  st <- area$static[[t]]
+  for (cn in grep("^le:", st$columns, value = TRUE, invert = TRUE)) {
+    m <- match(paste(lab$year, lab$age, lab$cohort), paste(st$labels$year, st$labels$age, st$labels$cohort))
+    cols[[cn]] <- matrix(pack_decoded_signed(st$values[m, cn], opts$q_fine), N, f$jobs)
+  }
+  for (p in f$spec$pairs) cols[[paste0(p, "_policy")]] <- cols[[paste0(p, "_baseline")]] - cols[[paste0(p, "_diff")]]
+  cols
+}
+
+# Rows the website shows: from the policy year to max_year.
+pack_shown_rows <- function(lab, g, opts) {
+  year <- as.integer(lab$year)
+  py <- if (!is.null(lab$policy_year)) as.integer(lab$policy_year) else as.integer(g)
+  year >= py & year <= opts$max_year
+}
+
+# One table's display fixes: cols, the reader's values, and ref, the CSV's (per fix column: rows x
+# jobs). Returns list(fix = bytes, fixes = count).
+pack_table_fixes <- function(cols, ref, spec, shown) {
+  fix_cols <- c(spec$output, spec$diff)
+  N <- nrow(ref[[1]])
+  J <- ncol(ref[[1]])
+  shown <- shown & !Reduce(`|`, lapply(ref, function(r) rowSums(is.na(r)) > 0))
+  # Counts below 1e-6 are floating-point noise around 0 (the CSVs' sign of it can differ from the
+  # interpolated runs'); the website clamps negatives to 0, so they are fixed as 0, which sums with
+  # the other sex exactly as the CSVs' did.
+  if (!length(spec$pairs)) for (i in 1:2) ref[[i]][abs(ref[[i]]) < 1e-6] <- 0
+  fx <- if (!length(spec$pairs)) {
+    k <- .pack_kernel$pack_fix_counts_cpp(cols[[fix_cols[1]]], cols[[fix_cols[2]]], ref[[1]], ref[[2]], shown)
+    data.frame(job = k[, 1], col = k[, 2], row = k[, 3])
+  } else {
+    do.call(rbind, lapply(spec$pairs, function(p) {
+      do.call(rbind, lapply(list(c("_baseline", 1), c("_policy", 1), c("_diff", 2)), function(x) {
+        cn <- paste0(p, x[1])
+        k <- .pack_kernel$pack_fix_percent_cpp(cols[[cn]], ref[[cn]], shown, as.integer(x[2]))
+        data.frame(job = k[, 1], col = rep(match(cn, fix_cols) - 1L, nrow(k)), row = k[, 2])
+      }))
+    }))
+  }
+  value <- vapply(seq_len(nrow(fx)), function(i) ref[[fx$col[i] + 1L]][fx$row[i] + 1L, fx$job[i] + 1L], numeric(1))
+  list(fix = pack_encode_fixes(fx$job, fx$col * N + fx$row, value, J), fixes = nrow(fx))
+}
+
+# Tables of an area in decoding order (the deaths table before the life-years derived from it).
+pack_table_order <- function(area) {
+  tn <- names(area$groups[[1]])
+  if (!is.null(area$pair)) tn <- c(setdiff(tn, area$pair$to), area$pair$to)
+  tn
+}
+
+# Adds display fixes to an area's fit (pack_area()). labels[[group]][[table]]: the table's CSV key
+# columns; refs[[group]][[table]]: per job the CSV's values (value columns and, for prevalence, the
+# diff columns), as printed (6 significant figures). Each table gets fix (bytes) and fixes (count).
+pack_fix_area <- function(area, labels, refs, opts) {
+  for (g in names(area$groups)) {
+    dec <- list()
+    for (t in pack_table_order(area)) {
+      f <- area$groups[[g]][[t]]
+      kc <- f$layout$keep[f$layout$canon]
+      full <- pack_decode_full(f, opts, dec, area$le, area$pair)
+      dec[[t]] <- list(full = full, layout = f$layout, fitted = f$fitted)
+      lab <- labels[[g]][[t]][kc, , drop = FALSE]
+      cols <- pack_area_columns(area, t, f, full, lab, opts)
+      fix_cols <- c(f$spec$output, f$spec$diff)
+      M <- do.call(cbind, lapply(refs[[g]][[t]], function(v) v[kc, fix_cols, drop = FALSE]))
+      ref <- lapply(setNames(seq_along(fix_cols), fix_cols), function(i) M[, seq(i, by = length(fix_cols), length.out = f$jobs), drop = FALSE])
+      fx <- pack_table_fixes(cols, ref, f$spec, pack_shown_rows(lab, g, opts))
+      area$groups[[g]][[t]][c("fix", "fixes")] <- fx
+    }
+  }
+  area
+}
+
+# The CSV keys (year, age, cohort; character) of a layout's rows in series order.
+pack_layout_keys <- function(lay) {
+  sr <- lay$series[lay$seg, , drop = FALSE]
+  year <- sr$y0 + (seq_along(lay$seg) - match(lay$seg, lay$seg))
+  age <- if (lay$has_age) ifelse(sr$step == 1L, as.character(year - suppressWarnings(as.integer(sr$cohort))), sr$age)
+  data.frame(year = as.character(year), age = if (lay$has_age) age, cohort = sr$cohort, stringsAsFactors = FALSE)
+}
+
+# Display fixes for the US the reader builds from the states (derivedUsColumns(): deaths and lyg
+# summed, results weighted by population), for one group. areas: the states' fits (with
+# pack_fix_area()'s inputs); labels[[table]]: CSV key columns; refs[[table]]: per US tag its CSV
+# values; tags[[table]]: the US tags in the header's order; weights[[state]]: list(male, female) on
+# the union static results rows (as pack_write() stores them). Returns per table list(fix, fixes).
+pack_us_fixes <- function(areas, g, labels, refs, tags, weights, opts) {
+  ref_area <- areas[[1]]
+  tn <- pack_table_order(ref_area)
+  # Every area has the same series (pack_write() checks), so the same row keys.
+  labs <- lapply(setNames(nm = tn), function(t) pack_layout_keys(ref_area$groups[[g]][[t]]$layout))
+  acc <- list()
+  for (st in names(areas)) {
+    a <- areas[[st]]
+    dec <- list()
+    for (t in tn) {
+      f <- a$groups[[g]][[t]]
+      lay <- f$layout
+      N <- length(lay$canon)
+      full <- pack_decode_full(f, opts, dec, a$le, a$pair)
+      dec[[t]] <- list(full = full, layout = lay, fitted = f$fitted)
+      lab <- labs[[t]]
+      cols <- pack_area_columns(a, t, f, full, lab, opts)
+      job <- a$tag_job[[t]][match(tags[[t]], a$tags[[t]])] + 1L
+      if (!length(f$spec$pairs)) {
+        for (cn in f$spec$output) acc[[t]][[cn]] <- (if (is.null(acc[[t]][[cn]])) 0 else acc[[t]][[cn]]) + cols[[cn]][, job, drop = FALSE]
+      } else {
+        u <- ref_area$static$results$labels
+        m <- match(paste(lab$year, lab$age, lab$cohort), paste(u$year, u$age, u$cohort))
+        for (sx in c("males", "females")) {
+          w <- pack_decoded_signed(weights[[st]][[if (sx == "males") "male" else "female"]][m], opts$q_fine)
+          w[!(w > 0)] <- 0
+          b <- cols[[paste0(sx, "_baseline")]][, job, drop = FALSE]
+          d <- cols[[paste0(sx, "_diff")]][, job, drop = FALSE]
+          for (k in c("b", "d", "w")) if (is.null(acc[[t]][[paste(sx, k)]])) acc[[t]][[paste(sx, k)]] <- 0
+          acc[[t]][[paste(sx, "b")]] <- acc[[t]][[paste(sx, "b")]] + w * b
+          acc[[t]][[paste(sx, "d")]] <- acc[[t]][[paste(sx, "d")]] + w * d
+          acc[[t]][[paste(sx, "w")]] <- acc[[t]][[paste(sx, "w")]] + matrix(w, length(w), length(job))
+        }
+      }
+    }
+  }
+  ratio <- function(a, b) ifelse(b > 0, a / b, 0)
+  out <- list()
+  for (t in tn) {
+    f <- ref_area$groups[[g]][[t]]
+    # The US CSV rows by key (the US results files have their own row order).
+    lab <- labs[[t]]
+    kc <- match(do.call(paste, lab), do.call(paste, labels[[t]][names(lab)]))
+    if (anyNA(kc)) stop("US rows missing for ", t)
+    cols <- acc[[t]]
+    if (length(f$spec$pairs)) {
+      x <- acc[[t]]
+      cols <- list()
+      for (sx in c("males", "females", "both")) {
+        if (sx == "both") {
+          W <- x[["males w"]] + x[["females w"]]
+          b <- ratio(x[["males b"]] + x[["females b"]], W)
+          d <- ratio(x[["males d"]] + x[["females d"]], W)
+        } else {
+          b <- ratio(x[[paste(sx, "b")]], x[[paste(sx, "w")]])
+          d <- ratio(x[[paste(sx, "d")]], x[[paste(sx, "w")]])
+        }
+        cols[[paste0(sx, "_baseline")]] <- b
+        cols[[paste0(sx, "_diff")]] <- d
+        cols[[paste0(sx, "_policy")]] <- b - d
+      }
+    }
+    ref <- lapply(setNames(nm = c(f$spec$output, f$spec$diff)), function(cn) {
+      matrix(vapply(refs[[t]], function(v) v[kc, cn], numeric(length(kc))), length(kc), length(tags[[t]]))
+    })
+    out[[t]] <- pack_table_fixes(cols, ref, f$spec, pack_shown_rows(lab, g, opts))
+  }
   out
 }
 
@@ -899,6 +1198,18 @@ pack_encode_table <- function(fits, opts) {
     sl <- f$seg[f$live]
     lapply(seq_len(1 + f$rank), function(k) pack_diff(comp(f, k)[f$live], sl, ord_of(k)))
   })
+  # Areas with identical fitted columns, live rows and series form a class (cls: its first area);
+  # within a class the reference search runs compiled (pack_refs_cpp(), same costs and choices).
+  cls <- seq_along(fits)
+  for (i in seq_along(fits)[-1]) for (m in unique(cls[seq_len(i - 1)])) {
+    g <- fits[[m]]
+    f <- fits[[i]]
+    if (identical(g$fitted, f$fitted) && identical(g$live, f$live) && identical(g$seg, f$seg)) {
+      cls[i] <- m
+      break
+    }
+  }
+  fast <- if (exists("pack_refs_cpp", envir = .pack_kernel, inherits = FALSE)) .pack_kernel$pack_refs_cpp(own, cls - 1L)
   lapply(seq_along(fits), function(i) {
     f <- fits[[i]]
     live <- f$live
@@ -909,8 +1220,30 @@ pack_encode_table <- function(fits, opts) {
       ord <- ord_of(k)
       x <- comp(f, k)
       best <- own[[i]][[k]]
-      best_cost <- pack_cost(best)
       ref <- -1L
+      if (!is.null(fast)) {
+        # Same-class areas done; then the others in order. Ties go to the earlier area, as below.
+        best_cost <- fast[[i]]$cost[k]
+        ref <- fast[[i]]$ref[k]
+        if (ref >= 0) best <- own[[i]][[k]] - own[[ref + 1L]][[k]]
+        for (m in seq_len(i - 1)) {
+          if (cls[m] == cls[i]) next
+          g <- fits[[m]]
+          if (k > 1 + g$rank || !identical(g$fitted, f$fitted) || length(g$live) != length(live)) next
+          y <- comp(g, k)
+          d <- pack_diff((x - ifelse(is.na(y), 0, y))[live], sl, ord)
+          cd <- pack_cost(d)
+          if (cd < best_cost || (cd == best_cost && ref >= 0 && m - 1L < ref)) {
+            best <- d
+            best_cost <- cd
+            ref <- m - 1L
+          }
+        }
+        streams[[k]] <- pack_varints(best)
+        refs[k] <- ref
+        next
+      }
+      best_cost <- pack_cost(best)
       for (m in seq_len(i - 1)) {
         g <- fits[[m]]
         if (k > 1 + g$rank || !identical(g$fitted, f$fitted) || length(g$live) != length(live)) next
@@ -990,7 +1323,8 @@ pack_series_json <- function(series) {
 #   us:       list(mode = "stored" (US is one of the areas), "derived" (taxes: the browser builds it
 #             from the states, needs weights) or "none"; weights: per state list(male, female) on
 #             the results static rows; order: per group, the US results rows as indices into the
-#             group's kept results rows).
+#             group's kept results rows; fix: per group and table, the derived US's display fixes
+#             (pack_us_fixes()), or a function of the group returning them, run in its file's task).
 #   groups_in_path: whether the CSV paths have a {group} folder.
 # Returns the manifest's stats.
 pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = "tcp-model-code R-fast", group_column = NULL) {
@@ -1015,8 +1349,10 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
   }
   all_tags <- lapply(setNames(nm = table_names), function(t) sort(unique(unlist(lapply(areas, function(a) a$tags[[t]]))), method = "radix"))
 
-  # One group's file (every area), returns its size.
+  # One group's file (every area), returns its size (attribute us_fixes: the US fixes' count).
   write_group_file <- function(g, file_areas, path) {
+    # us$fix: per group and table, or a function of the group computing them (in this task).
+    usfix <- if (is.function(us$fix)) us$fix(g) else us$fix[[g]]
     # Header values shared by tables or areas are written once: tags (when every table has the
     # same), and per area tagJob and jobs (when the same for every table); fitted per table (the
     # first area's) with per-area overrides.
@@ -1038,7 +1374,9 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
            series = pack_series_json(lay$series), order = pack_runs(lay$pos),
            derived = if (length(f$derived)) pack_derived_json(f$derived), leFrom = pair,
            correct = if (!is.null(f$corr)) opts$correct_px,
-           usOrder = if (!is.null(o)) pack_runs(lay$pos[o]))
+           usOrder = if (!is.null(o)) pack_runs(lay$pos[o]),
+           fixColumns = if (!is.null(usfix[[t]]) || any(vapply(file_areas, function(st) !is.null(areas[[st]]$groups[[g]][[t]]$fix), logical(1)))) I(c(f$spec$output, f$spec$diff)),
+           usFixBytes = if (!is.null(usfix[[t]])) length(usfix[[t]]$fix))
     })
     enc <- lapply(setNames(nm = table_names), function(t) {
       setNames(pack_encode_table(lapply(file_areas, function(st) areas[[st]]$groups[[g]][[t]]), opts), file_areas)
@@ -1061,6 +1399,7 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
                   derived = if (!identical(f$derived, ref$groups[[g]][[t]]$derived)) pack_derived_json(f$derived),
                   rank = f$rank, ref = I(enc[[t]][[st]]$refs), qCoef = if (f$q_coef != opts$q_coef) f$q_coef,
                   corrBytes = if (!is.null(f$corr)) length(enc[[t]][[st]]$corr),
+                  fixBytes = if (!is.null(f$fix)) length(f$fix),
                   order = if (!identical(own, ref$groups[[g]][[t]]$layout$pos)) pack_runs(own))
            }))
     })
@@ -1073,7 +1412,11 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
     sections <- list(mask = sec("mask"), scale = sec("scale"), coef = sec("coef"), basis = sec("basis"))
     if (opts$strict > 0) sections$patch <- sec("patch")
     if (opts$correct_px > 0) sections$corr <- sec("corr")
-    pack_write_file(path, header, sections, opts)
+    # Fixes: each area's tables, then the derived US's (us$fix).
+    fix <- unlist(c(lapply(file_areas, function(st) lapply(table_names, function(t) areas[[st]]$groups[[g]][[t]]$fix)),
+                    lapply(table_names, function(t) usfix[[t]]$fix)), use.names = FALSE)
+    if (length(fix)) sections$fix <- fix
+    structure(pack_write_file(path, header, sections, opts), us_fixes = sum(vapply(usfix, function(x) as.numeric(x$fixes), 0)))
   }
   # Common file: static values per area and table, and the US weights. Returns its size.
   write_common_file <- function() {
@@ -1120,18 +1463,20 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
     if (nzchar(g)) write_group_file(g, states, file.path(dir, paste0(g, ".gz"))) else write_common_file()
   }, error = function(e) e), mc.cores = cores, mc.preschedule = FALSE)
   for (d in done) if (inherits(d, "error") || inherits(d, "try-error")) stop("writing a file failed: ", conditionMessage(d))
-  bytes <- setNames(as.list(unlist(done)), c(groups, "common"))
+  us_fixes <- sum(vapply(done, function(d) if (is.null(attr(d, "us_fixes"))) 0 else attr(d, "us_fixes"), 0))
+  bytes <- setNames(lapply(done, function(d) as.numeric(d)), c(groups, "common"))
 
   stats <- lapply(setNames(nm = table_names), function(t) {
     s <- do.call(rbind, lapply(states, function(st) do.call(rbind, lapply(areas[[st]]$groups, function(gr) {
       c(gr[[t]]$accuracy, rank = gr[[t]]$rank, patches = length(gr[[t]]$patches),
         corrected = if (is.null(gr[[t]]$corr)) 0 else sum(gr[[t]]$corr$k1 != 0 | gr[[t]]$corr$k2 != 0),
-        patchValues = sum(vapply(gr[[t]]$patches, function(p) length(p$ints), numeric(1))))
+        patchValues = sum(vapply(gr[[t]]$patches, function(p) length(p$ints), numeric(1))),
+        fixes = if (is.null(gr[[t]]$fixes)) 0 else gr[[t]]$fixes, fixBytes = length(gr[[t]]$fix))
     }))))
     list(values = sum(s[, "n"]), pctSig4 = round(100 * sum(s[, "hits"]) / sum(s[, "n"]), 4),
          maxRelativeError = max(s[, "max_rel"]), rankMin = min(s[, "rank"]), rankMax = max(s[, "rank"]),
          rankMean = round(mean(s[, "rank"]), 2), patches = sum(s[, "patches"]), patchValues = sum(s[, "patchValues"]),
-         corrected = sum(s[, "corrected"]))
+         corrected = sum(s[, "corrected"]), fixes = sum(s[, "fixes"]), fixBytes = sum(s[, "fixBytes"]))
   })
   manifest <- list(
     format = "tcp-policy-packed", formatVersion = 5L, source = source,
@@ -1144,7 +1489,7 @@ pack_write <- function(dir, areas, prefixes, us, groups_in_path, opts, source = 
                   familyFloor = max(opts$family_floor), zeroFloor = opts$zero_floor, strict = opts$strict,
                   correctPx = opts$correct_px, correctColumns = if (opts$correct_px > 0) opts$correct_cols),
     quant = opts[c("q_coef", "q_scale", "q_fine", "order_coef", "order_scale", "order_fine")],
-    stats = stats, bytes = lapply(bytes, as.numeric), totalBytes = sum(unlist(bytes)))
+    stats = stats, usFixes = if (us_fixes > 0) us_fixes, bytes = lapply(bytes, as.numeric), totalBytes = sum(unlist(bytes)))
   # Leave out unset fields: jsonlite writes a NULL list element as {}, which the tool would read
   # as set (e.g. groupColumn: {} made it look for a grouping column that isn't there)
   manifest$target <- Filter(Negate(is.null), manifest$target)

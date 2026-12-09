@@ -130,23 +130,27 @@ us_fold <- function(term_list) Reduce(`+`, term_list)
 # The US results table from the summed terms, rows in the script's sort order. `labels` is the
 # year/age/cohort/policy_year layout shared by every state's results table.
 us_results_table <- function(s, labels) {
-  ratio <- function(num, den) ifelse(den > 0, num, 0) / ifelse(den > 0, den, 1)
-  bw <- s[, "mb_w"] + s[, "fb_w"]
-  pw <- s[, "mp_w"] + s[, "fp_w"]
   out <- data.frame(year = labels$year, age = as.character(labels$age), cohort = as.character(labels$cohort),
-                    males_baseline = ratio(s[, "mb_num"], s[, "mb_w"]),
-                    females_baseline = ratio(s[, "fb_num"], s[, "fb_w"]),
-                    males_policy = ratio(s[, "mp_num"], s[, "mp_w"]),
-                    females_policy = ratio(s[, "fp_num"], s[, "fp_w"]),
-                    both_baseline = ratio(s[, "mb_num"] + s[, "fb_num"], bw),
-                    both_policy = ratio(s[, "mp_num"] + s[, "fp_num"], pw),
-                    policy_year = labels$policy_year, stringsAsFactors = FALSE)
-  for (cl in c("males_baseline", "females_baseline", "males_policy", "females_policy", "both_baseline", "both_policy")) {
-    out[[cl]][is.na(out[[cl]])] <- 0
-  }
+                    us_results_values(s), policy_year = labels$policy_year, stringsAsFactors = FALSE)
   out <- out[us_results_order(out), ]
   rownames(out) <- NULL
   out
+}
+
+# The US results values from the summed terms, in the terms' row order (no value is NA: 0 where a
+# row has no weight).
+us_results_values <- function(s) {
+  ratio <- function(num, den) ifelse(den > 0, num, 0) / ifelse(den > 0, den, 1)
+  bw <- s[, "mb_w"] + s[, "fb_w"]
+  pw <- s[, "mp_w"] + s[, "fp_w"]
+  v <- cbind(males_baseline = ratio(s[, "mb_num"], s[, "mb_w"]),
+             females_baseline = ratio(s[, "fb_num"], s[, "fb_w"]),
+             males_policy = ratio(s[, "mp_num"], s[, "mp_w"]),
+             females_policy = ratio(s[, "fp_num"], s[, "fp_w"]),
+             both_baseline = ratio(s[, "mb_num"] + s[, "fb_num"], bw),
+             both_policy = ratio(s[, "mp_num"] + s[, "fp_num"], pw))
+  v[is.na(v)] <- 0
+  v
 }
 
 # Row order of the US results file (as update_us_results.py sorts it) for the rows of `labels`

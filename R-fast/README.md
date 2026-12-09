@@ -2,7 +2,7 @@
 
 A fast reimplementation of the cigarette-tax analysis in `R/`. It produces the same outputs from the same inputs:
 
-- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro with 10 workers, writing the packed TCP tool data takes about 4 s: 0.5 s to start, about 2.8 s for the model (at 4 tax levels per state, see below) and each state's packing fit, and 0.6 s to write the files. The script restarts itself once with a larger R vector heap (`R_VSIZE=512M`; R reads it only at startup), so the workers collect garbage less often (~0.5 s faster); set `R_VSIZE` yourself to choose another size. The first run on a machine takes longer, as it also compiles the C++ kernels (`lib/cohort_kernel.cpp`, `lib/pack_kernel.cpp`; a few seconds), byte-compiles the `lib/` files (1 s; `source_compiled()` in `lib/packages.R`, so the forked workers don't each compile them again), unpacks the model inputs' YSQ arrays (~230 MB) and builds the US population weights from their CSV (3 s); all are kept in the user cache for later runs. Writing the 98,280 per-tag CSVs as well runs all 843 scenarios × 7 policy years and takes longer. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
+- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro with 10 workers, writing the packed TCP tool data takes about 5 s: 0.4 s to start, about 3 s for the model (at 6 tax levels per state, see below), each state's packing fit and its display fixes, and 1.6 s for the US's fixes and writing the files. Every number the website shows is then the CSVs' (below). The script restarts itself once with a larger R vector heap (`R_VSIZE=512M`; R reads it only at startup; the restart costs ~0.1 s), so the workers collect garbage less often (~0.5 s faster); set `R_VSIZE` yourself to choose another size. The first run on a machine takes longer, as it also compiles the C++ kernels (`lib/cohort_kernel.cpp`, `lib/pack_kernel.cpp`; a few seconds), byte-compiles the `lib/` files (1 s; `source_compiled()` in `lib/packages.R`, so the forked workers don't each compile them again), unpacks the model inputs' YSQ arrays (~230 MB) and builds the US population weights from their CSV (3 s); all are kept in the user cache for later runs. Writing the 98,280 per-tag CSVs as well runs all 843 scenarios × 7 policy years and takes longer. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
 - **`run_tax_figures.R`** runs the no-policy baseline and the +$1 to +$5 tax runs, then draws the tax figures from `R/04_visualization_policy_specific.R` for the US and every state, as SVGs with an `index.html` page showing them all. Each state's prevalence figures also show the US in grey. This takes about 20 s.
   - The US is all states together, each with its own tax increase. Deaths and life-years are summed over states, and prevalence is weighted by each state's census population.
 
@@ -34,11 +34,14 @@ plus one with the baselines and the US population weights, 9 files in all. The t
 the browser and builds the US from the states (tcp-tool `docs/data/policy-coefficients.md`);
 `lib/coefficients.R` describes the format. `grid.coef_target` sets how exactly:
 
-- `compact` (default, about 3.0 MB, the fastest): 99.99% of values match the CSVs to 4 significant
-  figures and none is off by more than 0.1% for the states (tcp-tool `npm run test:coefficients`;
-  the US CSVs, averaged from the states' 6-digit values, differ by up to 0.13% in their smallest
-  values); every number the website displays is within one displayed digit too
-  (`check-packed-display.mjs`, below).
+- `compact` (default, about 3.3 MB): every number the website shows (hovers, end labels, heroes:
+  deaths avoided and life-years for males, females and both; prevalence and reduction) has the same
+  text as with the CSVs, the US included: 0 of 333 million displayed values differ (tcp-tool
+  `cypress/scripts/check-packed-display.mjs`), and every chart line is within 0.04% of its chart's
+  height. This takes display fixes (`grid.coef_fix`, on by default; below). Without them
+  (`--coef-fix=false`, about 3.2 MB, ~2.4 s): 99.96% of values match the CSVs to 4 significant
+  figures, every displayed number is within one displayed digit, and about 0.1% show another last
+  digit.
 - `display` (about 2.2 MB, about 2.5 s slower): what the website shows. Every displayed number is
   within one displayed digit and every chart line within 0.25% of the chart's height (tcp-tool
   `cypress/scripts/check-packed-display.mjs`).
@@ -46,16 +49,38 @@ the browser and builds the US from the states (tcp-tool `docs/data/policy-coeffi
 Either directory can be set alone; `--final-dir=` on the command line skips the CSVs:
 
 ```bash
-Rscript R-fast/run_tax_grid.R --final-dir= --coef-dir=../tcp-tool/public/data/taxes/2.0.5-packed   # ~8 s
+Rscript R-fast/run_tax_grid.R --final-dir= --coef-dir=../tcp-tool/public/data/taxes/2.0.5-packed   # ~5 s (--coef-fix=false: ~2.4 s)
 ```
 
-Without CSVs, the model only runs at no tax and 4 tax increases per state (3 for `display`; 255 or
-204 runs instead of 843). The tax enters the model only through the price change
+Without CSVs, the model only runs at no tax and 6 tax increases per state (4 without display fixes,
+3 for `display`; 306, 255 or 204 runs instead of 843). The tax enters the model only through the price change
 `tax / (price + tax/2)`, and every output is a smooth function of it, so each scenario is
 interpolated from those runs as a polynomial in it. Every value of every table, state and policy
-year is within 0.0006% of the model's own with 4 (0.026% with 3); `experiments/interp_lab.R`
-(`--nodes=3` for 3) checks this (rerun it after changing the model or its inputs). `--interp=off`
+year is within 2e-7% of the model's own with 6 levels, 0.0006% with 4 and 0.026% with 3; with 6 not
+one of the 60 million displayed state values shows another digit than the exact runs' (222 with 4).
+`experiments/interp_lab.R` (`--nodes=3` for 3) checks the values (rerun it after changing the model
+or its inputs). `--interp=off`
 runs every scenario. The CSVs always come from exact runs.
+
+With interpolation and `compact`, the packing fit also works from the tax-level runs alone
+(6 with display fixes, 4 without; `grid.coef_basis: nodes`, the default): each table's rows × 6 (or 4) values are fitted, and the
+scenarios' basis is the interpolation weights times the runs' basis. Every scenario is a fixed
+combination of the runs, so this fits the same information at a fraction of the work, and the
+file format is unchanged.
+
+Display fixes (`grid.coef_fix`, compact only). A fit is a small fraction of a displayed digit off,
+but a value near a rounding boundary can still show another last digit (5.26k against 5.27k). For
+every scenario the packer decodes each value as the browser will (`pack_decode_full()`,
+`pack_area_columns()`: the same float32 basis, derived rows and baselines), formats it as the
+website does (`abbreviateHero()`, one or two decimals of a percent; `pack_kernel.cpp` reproduces
+d3-format's rounding exactly, ties included), and compares it with the CSV's text. Each value that
+differs is stored as the CSV's own 6-significant-figure decimal, which the browser parses to the
+same double the CSV gave. The US, which the browser builds from the states, gets its own fixes
+against the US CSVs (`pack_us_fixes()`), computed while each policy year's file is written. About
+98,000 values (0.03%) are fixed, 0.5 MB before gzip, +0.08 MB in the files. The CSV values come
+from the interpolated runs, so this needs 6 levels (above), and the US's from the states' scenarios
+as the US CSVs are built (`us_tables()`). `coef_basis: fit` fits
+the interpolated scenarios instead.
 
 `tools/pack_csv_tree.R` packs any policy's existing CSV tree (taxes, air laws, T21, expenditure,
 health warnings, nicotine) the same way, from seconds to about 2 minutes (air laws reads 8 GB).

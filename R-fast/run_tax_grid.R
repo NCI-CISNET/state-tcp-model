@@ -25,16 +25,17 @@
 #   year holding every state and tag, and one with the baselines and US population weights, which
 #   the TCP tool decodes in the browser (building the US from the states). Set it instead of, or as
 #   well as, grid.final_dir; without final_dir no per-tag CSVs are written.
-# grid.coef_target: compact (default, pack_compact_opts(), ~3.0 MB: 4 significant figures of the
-#   CSVs' values, as tcp-tool's test-coefficient-data.mjs checks, and every displayed number within
-#   one displayed digit; the fastest) or display
+# grid.coef_target: compact (default, pack_compact_opts(), ~3.3 MB: with grid.coef_fix (default)
+#   every number the website shows has the CSVs' text, as tcp-tool's check-packed-display.mjs
+#   checks; without, 4 significant figures and within one displayed digit) or display
 #   (pack_display_compact_opts(), ~2.2 MB, ~2.5 s slower: every value the website shows within one
 #   displayed digit and every chart line within 0.25% of its height, as its check-packed-display.mjs
 #   checks).
-# grid.interp (default on) and grid.interp_levels (3 for display, 4 for compact): with only coef_dir
-#   set, the model runs at that many taxes per state (153 or 204 runs instead of 843; the no-tax
-#   tables are the baseline columns of any run) and every scenario is interpolated from them as a polynomial in the price change
-#   (interpolate_chunk()); every value is within 0.026% (3) or 0.0006% (4) of the model's
+# grid.interp (default on) and grid.interp_levels (3 for display, 6 for compact with fixes, else 4):
+#   with only coef_dir set, the model runs at that many taxes per state (153, 306 or 204 runs
+#   instead of 843; the no-tax tables are the baseline columns of any run) and every scenario is
+#   interpolated from them as a polynomial in the price change (interpolate_chunk()); every value
+#   is within 0.026% (3), 0.0006% (4) or 2e-7% (6) of the model's
 #   (experiments/interp_lab.R checks this, e.g. after changing the model or its inputs). The
 #   per-tag and raw CSVs always come from exact runs.
 #
@@ -58,8 +59,9 @@ script <- normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(), valu
 # The workers make many short-lived vectors, and with R's small default vector heap they collect
 # garbage very often. R reads the starting heap size (R_VSIZE) only at startup, so the script
 # restarts itself once with a larger one: ~0.5 s faster for the full grid. Set R_VSIZE to choose
-# another size.
-if (!nzchar(Sys.getenv("R_VSIZE"))) {
+# another size. Only when run directly (sys.nframe() == 0): scripts that evaluate this file's
+# set-up (experiments/interp_lab.R) keep running in their own process.
+if (!nzchar(Sys.getenv("R_VSIZE")) && sys.nframe() == 0L) {
   Sys.setenv(R_VSIZE = "512M")
   quit(save = "no", status = system2(file.path(R.home("bin"), "Rscript"), shQuote(c(script, commandArgs(TRUE)))))
 }
@@ -97,6 +99,7 @@ coef_target <- settings$get("grid", "coef_target", default = "compact")
 base_opts <- switch(coef_target, display = pack_display_compact_opts(), compact = pack_compact_opts(),
                     stop("coef_target must be display or compact"))
 coef_opts <- modifyList(base_opts, list(
+  rel_tol = settings$get("grid", "coef_rel_tol", type = "nums", default = base_opts$rel_tol),
   hit_rate = settings$get("grid", "coef_hit_rate", type = "nums", default = base_opts$hit_rate),
   max_rel = settings$get("grid", "coef_max_rel", type = "nums", default = base_opts$max_rel),
   max_year = settings$get("grid", "coef_max_year", type = "int", default = base_opts$max_year)))
@@ -120,10 +123,20 @@ use_cache <- settings$get("grid", "cache", type = "bool", default = FALSE) && is
 # state and fill in the grid from them (interpolate_chunk()); the CSVs always come from exact runs.
 # 3 levels keep every value within 0.026% of the model's (well inside the display target), 4 within
 # 0.0006% (the compact target's 4 significant figures).
-interp_levels <- settings$get("grid", "interp_levels", type = "int", default = if (coef_target == "display") 3L else 4L)
+# Display fixes (compact only): every number the website shows has the CSVs' text; see pack_fix_area().
+coef_fix <- settings$get("grid", "coef_fix", type = "bool", default = coef_target == "compact")
+if (coef_fix && coef_target != "compact") stop("grid.coef_fix needs coef_target: compact")
+# 6 levels with fixes: interpolation then changes no displayed digit (4: 222 of 60 million).
+interp_levels <- settings$get("grid", "interp_levels", type = "int",
+                              default = if (coef_target == "display") 3L else if (coef_fix) 6L else 4L)
 use_interp <- settings$get("grid", "interp", type = "bool", default = TRUE) && interp_levels > 0 &&
   is.null(raw_dir) && is.null(final_dir)
 if (use_interp) use_cache <- FALSE
+# grid.coef_basis: "fit" fits each state's packed data over all its scenarios; "nodes" (compact
+# target only) fits it over the interpolation runs alone and maps the basis onto the scenarios
+# through the interpolation weights (same file format; see pack_state_tables()).
+coef_basis <- settings$get("grid", "coef_basis", default = "nodes")
+if (coef_basis == "nodes" && !(use_interp && coef_target == "compact")) coef_basis <- "fit"
 if (settings$get("grid", "kernel", type = "bool", default = TRUE)) load_kernel(file.path(fast_dir, "lib", "cohort_kernel.cpp"))
 pack_load_kernel(file.path(fast_dir, "lib", "pack_kernel.cpp"))
 value_cols <- list(deaths = c("deaths_avoided_males", "deaths_avoided_females"),
@@ -292,15 +305,23 @@ compute_scenario <- function(job, cache) {
   })
   raw <- if (!is.null(raw_dir)) lapply(tables, tcp_table_df) else NULL
   if (!need_final) return(list(raw = raw, final = NULL, part = NULL))
-  part <- list(state = job$state, tags = job$tags, deaths = tables$deaths$values, lyg = tables$lyg$values)
+  # The US inputs (part) are only read for the US CSVs.
+  if (is.null(final_dir)) return(list(raw = raw, final = tables, part = NULL))
+  list(raw = raw, final = tables, part = us_part(job$state, job$tags, tables, cache))
+}
+
+# What the US files need from one scenario of a state (its final tables): deaths and lyg, and the
+# population-weighted results terms.
+us_part <- function(state, tags, tables, cache) {
+  part <- list(state = state, tags = tags, deaths = tables$deaths$values, lyg = tables$lyg$values)
   if (!is.null(us_pop)) {
-    if (is.null(cache$weights)) cache$weights <- us_row_weights(us_pop[[job$state]], tables$results$labels)
+    if (is.null(cache$weights)) cache$weights <- us_row_weights(us_pop[[state]], tables$results$labels)
     # The values update_us_results.py reads back from this state's 6-significant-digit files.
     v <- tables$results$values
     vals <- lapply(setNames(nm = value_cols$results[1:4]), function(cl) signif(v[, cl], 6))
     part$us <- us_terms(vals, cache$weights)
   }
-  list(raw = raw, final = tables, part = part)
+  part
 }
 
 if (use_cache) {
@@ -355,7 +376,7 @@ run_scenario <- function(job, cache) {
 # Chebyshev-Lobatto points up to the state's largest p, and each representative gets the degree
 # interp_levels polynomial in p through them. With 4 levels every value of every table, state and
 # policy year (2025 inputs) is within 0.0006% of the model's own (experiments/interp_lab.R).
-interpolate_chunk <- function(chunk, cache) {
+interpolate_chunk <- function(chunk, cache, nodes_only = FALSE) {
   ip <- chunk[[1]]$initprice
   total <- vapply(chunk, function(j) max(0, j$ppp - j$initprice) + j$tax, numeric(1))
   p <- total / (ip + total / 2)
@@ -379,7 +400,13 @@ interpolate_chunk <- function(chunk, cache) {
     })
   }
   W <- if (n) outer(p / pmax, 0:n, `^`) %*% solve(outer(pn / pmax, 0:n, `^`)) else matrix(1, length(p), 1)
-  lapply(seq_along(chunk), function(j) {
+  if (nodes_only) return(list(nodes = nodes, W = W))
+  interp_jobs(nodes, W)
+}
+
+# Every job's tables from the node runs and the weights (W: jobs x nodes).
+interp_jobs <- function(nodes, W) {
+  lapply(seq_len(nrow(W)), function(j) {
     lapply(setNames(nm = names(nodes[[1]])), function(k) {
       v <- nodes[[1]][[k]]$values * W[j, 1]
       for (i in seq_along(nodes)[-1]) v <- v + nodes[[i]][[k]]$values * W[j, i]
@@ -388,40 +415,82 @@ interpolate_chunk <- function(chunk, cache) {
   })
 }
 
+# Each policy year's rows of the tables (labels: one data frame per table) and their CSV key
+# columns as character. The same for every state, so computed once per process; returning the same
+# label objects also lets pack_area()'s layout lookups match them at once.
+.py_rows_memo <- new.env()
+policy_year_rows <- function(labs) {
+  if (!is.null(.py_rows_memo$labs) && identical(.py_rows_memo$labs, labs)) return(.py_rows_memo$split)
+  split <- lapply(setNames(nm = as.character(policy_years)), function(py) {
+    lapply(labs, function(lab) {
+      rows <- which(lab$policy_year == py)
+      keys <- intersect(pack_key_columns, names(lab))
+      list(rows = rows, labels = as.data.frame(lapply(lab[rows, keys, drop = FALSE], as.character), stringsAsFactors = FALSE))
+    })
+  })
+  .py_rows_memo$labs <- labs
+  .py_rows_memo$split <- split
+  split
+}
+
 # One state's packed fit (pack_area() in lib/coefficients.R) from all its representatives' tables
 # (one per job): per policy year and table, the CSV key columns and each job's value columns as the
 # CSV files hold them.
-pack_state_tables <- function(st, chunk, finals) {
+# One table's values as the CSVs hold them (digits = 6: 6 significant figures; Inf: as they are),
+# for results with the diff columns.
+csv_values <- function(k, v, digits) {
+  diff_of <- c(males_diff = "males", females_diff = "females", both_diff = "both")
+  if (pack_has_kernel()) {  # the same values in one pass (pack_kernel.cpp, R's own fprec())
+    d <- if (k == "results") diff_of else character(0)
+    # sprintf, not paste0: paste0(character(0), "_x") is "_x".
+    out <- .pack_kernel$pack_signif_diff_cpp(v, match(sprintf("%s_baseline", d), colnames(v)), match(sprintf("%s_policy", d), colnames(v)), digits)
+    dimnames(out) <- list(rownames(v), c(colnames(v), names(d)))
+    return(out)
+  }
+  if (k == "results") {
+    v <- cbind(v, males_diff = v[, "males_baseline"] - v[, "males_policy"],
+               females_diff = v[, "females_baseline"] - v[, "females_policy"],
+               both_diff = v[, "both_baseline"] - v[, "both_policy"])
+  }
+  if (is.finite(digits)) signif(v, digits) else v
+}
+
+# Per policy year and table, the CSV key columns and each job's values (csv_values()).
+csv_tables <- function(job_tables, digits) {
+  types <- setNames(nm = names(value_cols))
+  split <- policy_year_rows(lapply(job_tables[[1]], `[[`, "labels"))
+  lapply(setNames(nm = as.character(policy_years)), function(py) {
+    lapply(types, function(k) {
+      sp <- split[[py]][[k]]
+      list(labels = sp$labels, values = lapply(job_tables, function(f) csv_values(k, f[[k]]$values[sp$rows, , drop = FALSE], digits)))
+    })
+  })
+}
+
+# Adds the display fixes (pack_fix_area()) to an area's fit: refs are its csv_tables() at 6 digits.
+fix_area <- function(pack, refs) {
+  pack_fix_area(pack, lapply(refs, function(g) lapply(g, `[[`, "labels")), lapply(refs, function(g) lapply(g, `[[`, "values")), coef_opts)
+}
+
+pack_state_tables <- function(st, chunk, finals, W = NULL, job_tables = NULL) {
   tags <- unlist(lapply(chunk, `[[`, "tags"))
   job <- rep(seq_along(chunk), lengths(lapply(chunk, `[[`, "tags")))
   o <- order(tags, method = "radix")
-  diff_of <- c(males_diff = "males", females_diff = "females", both_diff = "both")
-  csv_values <- function(k, v) {
-    if (pack_has_kernel()) {  # the same values in one pass (pack_kernel.cpp, R's own fprec())
-      d <- if (k == "results") diff_of else character(0)
-      # sprintf, not paste0: paste0(character(0), "_x") is "_x".
-      out <- .pack_kernel$pack_signif_diff_cpp(v, match(sprintf("%s_baseline", d), colnames(v)), match(sprintf("%s_policy", d), colnames(v)), 6)
-      dimnames(out) <- list(rownames(v), c(colnames(v), names(d)))
-      return(out)
-    }
-    if (k == "results") {
-      v <- cbind(v, males_diff = v[, "males_baseline"] - v[, "males_policy"],
-                 females_diff = v[, "females_baseline"] - v[, "females_policy"],
-                 both_diff = v[, "both_baseline"] - v[, "both_policy"])
-    }
-    signif(v, 6)
-  }
   types <- setNames(nm = names(value_cols))
-  tables <- lapply(setNames(nm = as.character(policy_years)), function(py) {
-    lapply(types, function(k) {
-      lab <- finals[[1]][[k]]$labels
-      rows <- which(lab$policy_year == py)
-      keys <- intersect(pack_key_columns, names(lab))
-      list(labels = as.data.frame(lapply(lab[rows, keys, drop = FALSE], as.character), stringsAsFactors = FALSE),
-           values = lapply(finals, function(f) csv_values(k, f[[k]]$values[rows, , drop = FALSE])))
-    })
-  })
+  # As the CSVs print them (6 significant figures); node runs (W) are not CSV values: kept as they are.
+  tables <- csv_tables(finals, if (is.null(W)) 6 else Inf)
   pack <- pack_area(tables, lapply(types, function(k) tags[o]), lapply(types, function(k) job[o] - 1L), coef_opts)
+  # Fitted over the interpolation nodes (finals = the node runs; W = each job's weights on them):
+  # a job's values are W[job, ] %*% the node values, so its basis is W %*% the nodes' basis.
+  if (!is.null(W)) {
+    for (g in names(pack$groups)) for (k in names(pack$groups[[g]])) {
+      f <- pack$groups[[g]][[k]]
+      f$V <- matrix(pack_f32(W %*% f$V), nrow(W), ncol(f$V))
+      f$jobs <- nrow(W)
+      pack$groups[[g]][[k]] <- f
+    }
+  }
+  if (coef_fix) pack <- fix_area(pack, if (is.null(W)) tables else csv_tables(job_tables, 6))
   pack$state <- st
   pack$results_labels <- lapply(tables, function(t) t$results$labels)
   pack
@@ -445,7 +514,7 @@ message(sprintf("%d states, %d scenarios x %d policy years, %d chunks, %d worker
                 if (use_cache) "on" else "off", link_mode))
 # The worker functions compiled here, once, rather than by the JIT in every forked worker (the lib
 # files are already compiled: source_compiled()).
-for (f in c("compute_scenario", "run_scenario", "interpolate_chunk", "pack_state_tables")) assign(f, compiler::cmpfun(get(f)))
+for (f in c("compute_scenario", "run_scenario", "interpolate_chunk", "interp_jobs", "pack_state_tables", "policy_year_rows", "csv_tables", "us_part")) assign(f, compiler::cmpfun(get(f)))
 t_start <- Sys.time()
 # Persistent forked workers handed one chunk at a time (load balanced). Unlike
 # mclapply(mc.preschedule = FALSE), which forks a new process per chunk, a worker reuses its
@@ -464,8 +533,21 @@ res <- run_chunks(chunks, function(chunk) {
   hits <- 0
   finals <- list()
   runs <- length(chunk)
-  if (use_interp) {
+  W <- NULL
+  job_tables <- NULL
+  if (use_interp && coef_basis == "nodes") {
+    ni <- interpolate_chunk(chunk, cache, nodes_only = TRUE)
+    # The p = 0 node is no change (every fitted value is 0 there), so only the others are fitted.
+    keep <- if (length(ni$nodes) > 1) -1L else 1L
+    finals <- ni$nodes[keep]
+    W <- ni$W[, keep, drop = FALSE]
+    # Every job's tables, for the display fixes' CSV values and the US.
+    if (coef_fix) job_tables <- interp_jobs(ni$nodes, ni$W)
+    runs <- if (all(vapply(chunk, function(j) max(0, j$ppp - j$initprice) + j$tax, 0) == 0)) 1L else interp_levels
+    chunk_jobs <- list()
+  } else if (use_interp) {
     finals <- interpolate_chunk(chunk, cache)
+    job_tables <- finals
     runs <- if (all(vapply(chunk, function(j) max(0, j$ppp - j$initprice) + j$tax, 0) == 0)) 1L else interp_levels
     chunk_jobs <- list()
   } else {
@@ -481,9 +563,24 @@ res <- run_chunks(chunks, function(chunk) {
     else if (!identical(layout, r$labels)) stop("output layout differs within ", job$state)
     parts[[length(parts) + 1]] <- p
   }
-  pack <- if (!is.null(coef_dir)) pack_state_tables(chunk[[1]]$state, chunk, finals)
+  # For the US fixes the main process rebuilds the US CSVs' values from the states' scenarios: it
+  # gets the node runs and weights (interp_jobs() there gives the same values), not every job's
+  # tables (~4x the size).
+  us_src <- NULL
+  if (coef_fix && is.null(final_dir) && !is.null(job_tables)) {
+    layout <- lapply(job_tables[[1]], `[[`, "labels")
+    us_src <- list(state = chunk[[1]]$state, tags = lapply(chunk, `[[`, "tags"), W = ni$W,
+                   nodes = lapply(ni$nodes, function(n) lapply(n, `[[`, "values")))  # labels: layout
+    if (!is.null(us_pop)) us_src$weights <- us_row_weights(us_pop[[chunk[[1]]$state]], layout$results)
+  }
+  pack <- if (!is.null(coef_dir)) pack_state_tables(chunk[[1]]$state, chunk, finals, W, job_tables)
+  # The population weights pack_write() stores, on the state's static results rows.
+  if (!is.null(us_src) && !is.null(us_pop)) {
+    us_src$union_labels <- pack$static$results$labels
+    us_src$union_weights <- us_row_weights(us_pop[[chunk[[1]]$state]], us_src$union_labels)
+  }
   list(n = length(chunk), runs = runs, secs = as.numeric(difftime(Sys.time(), t0, units = "secs")),
-       parts = parts, layout = layout, hits = hits, pack = pack)
+       parts = parts, layout = layout, hits = hits, pack = pack, us_src = us_src)
 })
 
 failed <- vapply(res, function(r) inherits(r, "try-error") || is.null(r), logical(1))
@@ -498,7 +595,8 @@ message(sprintf("model + state files: %d scenarios (%d model runs%s) in %.1fs wa
                 length(jobs), sum(sapply(res, `[[`, "runs")), if (use_interp) sprintf(", %d tax levels per state", interp_levels) else "",
                 wall, busy, length(jobs) / wall, sum(sapply(res, `[[`, "hits"))))
 
-if (!is.null(final_dir)) {
+us_from_parts <- !is.null(final_dir) || (coef_fix && !is.null(coef_dir))
+if (us_from_parts) {
   # US files, from the workers' returned values: deaths and lyg are the state tables added in
   # sorted state order with missing values counting as 0 (DataFrame.add(fill_value = 0) in
   # processing.ipynb); results are population weighted as update_us_results.py does.
@@ -506,28 +604,41 @@ if (!is.null(final_dir)) {
   layout <- res[[1]]$layout
   for (r in res) if (!identical(r$layout, layout)) stop("output layout differs between states")
   parts <- unlist(lapply(res, `[[`, "parts"), recursive = FALSE)
+  us_src <- Filter(Negate(is.null), lapply(res, `[[`, "us_src"))
   rm(res)
   part_of <- new.env()
   for (i in seq_along(parts)) for (tag in parts[[i]]$tags) assign(paste(parts[[i]]$state, tag), i, envir = part_of)
-  tags <- sort(unique(unlist(lapply(parts, `[[`, "tags"))), method = "radix")
+  tags <- if (length(parts)) sort(unique(unlist(lapply(parts, `[[`, "tags"))), method = "radix")
+  if (length(us_src)) {
+    names(us_src) <- vapply(us_src, `[[`, "", "state")
+    tags <- sort(unique(unlist(lapply(us_src, `[[`, "tags"))), method = "radix")
+  }
   add_fill <- function(a, b) {
+    if (!anyNA(a) && !anyNA(b)) return(a + b)
     s <- a + b
     s[is.na(a) & !is.na(b)] <- b[is.na(a) & !is.na(b)]
     s[!is.na(a) & is.na(b)] <- a[!is.na(a) & is.na(b)]
     s
   }
-  us_tables <- function(tag) {
-    idx <- vapply(states, function(st) get(paste(st, tag), envir = part_of), integer(1))
+  # The US tables of one tag from its states' parts (part_for(state, tag)), as the US CSVs.
+  # ordered = FALSE: results rows in lay's order (as the terms), not the US files'.
+  us_tables <- function(tag, part_for = function(st, tag) parts[[get(paste(st, tag), envir = part_of)]], lay = layout, ordered = TRUE) {
+    ps <- lapply(states, part_for, tag = tag)
     out <- list()
     for (k in c("deaths", "lyg")) {
-      m <- parts[[idx[1]]][[k]]
-      for (i in idx[-1]) m <- add_fill(m, parts[[i]][[k]])
-      out[[k]] <- list(labels = layout[[k]], values = m)
+      m <- ps[[1]][[k]]
+      for (p in ps[-1]) m <- add_fill(m, p[[k]])
+      out[[k]] <- list(labels = lay[[k]], values = m)
     }
     if (!is.null(us_pop)) {
-      us <- us_results_table(us_fold(lapply(idx, function(i) parts[[i]]$us)), layout$results)
-      out$results <- list(labels = us[c("year", "age", "cohort", "policy_year")],
-                          values = as.matrix(us[value_cols$results]))
+      terms <- us_fold(lapply(ps, `[[`, "us"))
+      if (ordered) {
+        us <- us_results_table(terms, lay$results)
+        out$results <- list(labels = us[c("year", "age", "cohort", "policy_year")],
+                            values = as.matrix(us[value_cols$results]))
+      } else {
+        out$results <- list(labels = lay$results, values = us_results_values(terms)[, value_cols$results, drop = FALSE])
+      }
     }
     out
   }
@@ -540,8 +651,10 @@ if (!is.null(final_dir)) {
     check_done(mclapply(tags, function(tag) { write_final(us_tables(tag), "US", tag, us_fmt); TRUE },
                         mc.cores = workers), "US files")
   }
-  message(sprintf("US files (%s): %.1fs", if (is.null(us_pop)) "deaths, lyg; no --population-csv so no results" else "deaths, lyg, results",
-                  as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+  if (!is.null(final_dir)) {
+    message(sprintf("US files (%s): %.1fs", if (is.null(us_pop)) "deaths, lyg; no --population-csv so no results" else "deaths, lyg, results",
+                    as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+  }
 }
 
 if (!is.null(coef_dir)) {
@@ -552,20 +665,60 @@ if (!is.null(coef_dir)) {
   packs <- packs[sort(names(packs), method = "radix")]
   ref <- packs[[1]]
   us <- list(mode = "none")
+  if (coef_fix && is.null(us_pop)) stop("grid.coef_fix needs inputs.population_csv (the US results)")
   if (!is.null(us_pop)) {
     union_labels <- ref$static$results$labels
     us <- list(mode = "derived",
-               weights = lapply(packs, function(p) us_row_weights(us_pop[[p$state]], union_labels)),
+               weights = lapply(packs, function(p) {
+                 x <- if (exists("us_src")) us_src[[p$state]]  # from the worker when it is on these rows
+                 if (!is.null(x$union_weights) && identical(x$union_labels, union_labels)) x$union_weights
+                 else us_row_weights(us_pop[[p$state]], union_labels)
+               }),
                order = lapply(setNames(nm = as.character(policy_years)), function(py) {
                  list(results = us_results_order(ref$results_labels[[py]][ref$groups[[py]]$results$layout$keep, , drop = FALSE]))
                }))
+    if (coef_fix) {
+      # The US CSVs' values per tag (as the CSV path builds them), then per policy year the fixes
+      # that give the US the browser builds from the states the same text.
+      table_tags <- lapply(setNames(nm = names(value_cols)), function(k) sort(unique(unlist(lapply(packs, function(p) p$tags[[k]]))), method = "radix"))
+      for (k in names(table_tags)) if (!identical(table_tags[[k]], tags)) stop("US tags differ from the states' for ", k)
+      # Run in pack_write()'s task for each group's file.
+      us$fix <- function(g) {
+        # This policy year's rows only. A state's part is rebuilt once per scenario (job), from its
+        # node runs as the worker interpolated them, and shared by the scenario's tags.
+        rows <- lapply(layout, function(l) which(as.character(l$policy_year) == g))
+        lay_g <- Map(function(l, r) l[r, , drop = FALSE], layout, rows[names(layout)])
+        memo <- new.env()
+        part_for <- function(st, tag) {
+          x <- us_src[[st]]
+          j <- which(vapply(x$tags, function(t) tag %in% t, logical(1)))
+          key <- paste(st, j)
+          if (is.null(memo[[key]])) {
+            if (is.null(memo[[st]])) {
+              memo[[st]] <- new.env()
+              memo[[st]]$weights <- lapply(x$weights, function(w) w[rows$results])
+              memo[[st]]$nodes <- lapply(x$nodes, function(n) Map(function(v, k) list(labels = lay_g[[k]], values = v[rows[[k]], , drop = FALSE]), n, names(n)))
+            }
+            memo[[key]] <- us_part(st, tag, interp_jobs(memo[[st]]$nodes, x$W[j, , drop = FALSE])[[1]], memo[[st]])
+          }
+          memo[[key]]
+        }
+        tabs <- lapply(tags, us_tables, part_for = part_for, lay = lay_g, ordered = FALSE)
+        types <- setNames(nm = names(value_cols))
+        labels <- lapply(types, function(k) tabs[[1]][[k]]$labels)
+        refs <- lapply(types, function(k) lapply(tabs, function(u) csv_values(k, u[[k]]$values, 6)))
+        pack_us_fixes(packs, g, labels, refs, table_tags, weights, coef_opts)
+      }
+      weights <- us$weights
+    }
   }
   summary <- pack_write(coef_dir, packs, setNames(as.list(names(value_cols)), names(value_cols)), us, TRUE, coef_opts,
                         source = "tcp-model-code R-fast/run_tax_grid.R")
   for (type in names(summary)) {
     s <- summary[[type]]
-    message(sprintf("packed %-7s %s%% of values within target, largest error %.3f%%, rank %d-%d (mean %.2f)",
-                    type, format(s$pctSig4), 100 * s$maxRelativeError, s$rankMin, s$rankMax, s$rankMean))
+    message(sprintf("packed %-7s %s%% of values within target, largest error %.3f%%, rank %d-%d (mean %.2f)%s",
+                    type, format(s$pctSig4), 100 * s$maxRelativeError, s$rankMin, s$rankMax, s$rankMean,
+                    if (coef_fix) sprintf(", %d display fixes (%.0f KB)", s$fixes, s$fixBytes / 1e3) else ""))
   }
   sizes <- file.size(list.files(coef_dir, full.names = TRUE, recursive = TRUE))
   message(sprintf("packed files: %d, %.2f MB, %.1fs", length(sizes), sum(sizes) / 1e6,

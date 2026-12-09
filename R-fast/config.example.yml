@@ -25,9 +25,11 @@ grid:
   workers: 10              # parallel processes (default: cores - 2); 12 is only ~0.1 s faster on a 12-core M3 Pro
   link: symlink            # duplicate files: symlink, hard (hard links) or off (copies)
   cache: off               # on: reuse model results when inputs and model code are unchanged (~0.5 GB, saves ~5 s)
-  coef_target: compact     # packed files: compact (4 significant figures and every displayed digit, ~3.0 MB, fastest) or display (what the website shows, ~2.2 MB, ~2.5 s slower)
+  coef_target: compact     # packed files: compact (~3.3 MB; with coef_fix every displayed number is the CSVs') or display (what the website shows, ~2.2 MB, ~2.5 s slower)
   interp: on               # packed-only runs: model at a few tax levels per state, the rest interpolated
-  # interp_levels: 4       # default 4 for compact (within 0.0006%), 3 for display (within 0.026%)
+  # interp_levels: 6       # default 6 for compact with coef_fix (within 2e-7%; 4: 0.0006%), 3 for display (0.026%)
+  # coef_fix: true          # compact: store the values whose displayed text would differ from the CSVs' (~+0.08 MB, ~+2.5 s)
+  # coef_basis: nodes       # compact with interpolation: fit the 4 tax-level runs, not every scenario (faster, about as accurate); fit to fit every scenario
   kernel: on               # compiled C++ kernel (off: pure R, same results, slower)
 
 # run_tax_figures.R: baseline and +$1..+$5 tax runs with full outputs, and the R/04 tax figures.
