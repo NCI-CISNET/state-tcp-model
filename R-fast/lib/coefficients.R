@@ -998,13 +998,14 @@ pack_encode_fixes <- function(job, pos, value, jobs) {
   while (any(z <- M != 0 & M %% 10 == 0)) { M[z] <- M[z] / 10; E[z] <- E[z] + 1L }
   E[M == 0] <- 0L
   key <- paste(pos, M, E)
-  shared <- names(which(table(key) == jobs))
+  id <- match(key, key)
+  is_shared <- tabulate(id, length(key))[id] == jobs
   block <- function(i) {
     o <- i[order(pos[i])]
     c(length(o), rbind(diff(c(-1, pos[o])) - 1, M[o], E[o]))
   }
-  all <- which(key %in% shared & job == 0L)
-  own <- !(key %in% shared)
+  all <- which(is_shared & job == 0L)
+  own <- !is_shared
   pack_varints(c(block(all), unlist(lapply(seq_len(jobs) - 1L, function(j) block(which(own & job == j))))))
 }
 
@@ -1030,31 +1031,81 @@ pack_shown_rows <- function(lab, g, opts) {
   year >= py & year <= opts$max_year
 }
 
-# One table's display fixes: cols, the reader's values, and ref, the CSV's (per fix column: rows x
-# jobs). Returns list(fix = bytes, fixes = count).
-pack_table_fixes <- function(cols, ref, spec, shown) {
-  fix_cols <- c(spec$output, spec$diff)
-  N <- nrow(ref[[1]])
-  J <- ncol(ref[[1]])
-  shown <- shown & !Reduce(`|`, lapply(ref, function(r) rowSums(is.na(r)) > 0))
-  # Counts below 1e-6 are floating-point noise around 0 (the CSVs' sign of it can differ from the
-  # interpolated runs'); the website clamps negatives to 0, so they are fixed as 0, which sums with
-  # the other sex exactly as the CSVs' did.
-  if (!length(spec$pairs)) for (i in 1:2) ref[[i]][abs(ref[[i]]) < 1e-6] <- 0
-  fx <- if (!length(spec$pairs)) {
-    k <- .pack_kernel$pack_fix_counts_cpp(cols[[fix_cols[1]]], cols[[fix_cols[2]]], ref[[1]], ref[[2]], shown)
-    data.frame(job = k[, 1], col = k[, 2], row = k[, 3])
-  } else {
-    do.call(rbind, lapply(spec$pairs, function(p) {
-      do.call(rbind, lapply(list(c("_baseline", 1), c("_policy", 1), c("_diff", 2)), function(x) {
-        cn <- paste0(p, x[1])
-        k <- .pack_kernel$pack_fix_percent_cpp(cols[[cn]], ref[[cn]], shown, as.integer(x[2]))
-        data.frame(job = k[, 1], col = rep(match(cn, fix_cols) - 1L, nrow(k)), row = k[, 2])
-      }))
-    }))
+# The display checks of a table: counts (kind 0, abbreviateHero) of males a and females b together;
+# percents (kind 1 or 2 decimals) one column a each, a difference with its baseline as scale.
+.pack_fix_checks_memo <- new.env()
+pack_fix_checks <- function(spec) {
+  memo <- paste(c(spec$output, "|", spec$pairs), collapse = " ")
+  if (is.null(.pack_fix_checks_memo[[memo]])) .pack_fix_checks_memo[[memo]] <- pack_fix_checks_new(spec)
+  .pack_fix_checks_memo[[memo]]
+}
+pack_fix_checks_new <- function(spec) {
+  if (!length(spec$pairs)) return(data.frame(kind = 0L, a = spec$output[1], b = spec$output[2], scale = NA_character_))
+  do.call(rbind, lapply(spec$pairs, function(p) {
+    data.frame(kind = c(1L, 1L, 2L), a = paste0(p, c("_baseline", "_policy", "_diff")), b = NA_character_,
+               scale = c(NA, NA, paste0(p, "_baseline")))
+  }))
+}
+
+# The candidates (pack_fix_candidates_cpp()) of a table's checks from its value matrices: cols, the
+# reader's, and approx, the CSVs' to within pack_fix_tol (per column rows x jobs). Returns
+# list(check, job, row, d1, d2) as pack_fix_scan_cpp() does.
+pack_fix_tol <- 2e-5
+pack_fix_scan_matrices <- function(cols, approx, checks, shown) {
+  for (r in approx) if (anyNA(r)) shown <- shown & rowSums(is.na(r)) == 0
+  none <- matrix(0, 0, 0)
+  at <- function(m, k) m[cbind(k[, 2] + 1L, k[, 1] + 1L)]
+  parts <- lapply(seq_len(nrow(checks)), function(i) {
+    ch <- checks[i, ]
+    k <- .pack_kernel$pack_fix_candidates_cpp(cols[[ch$a]], if (ch$kind == 0L) cols[[ch$b]] else none, approx[[ch$a]],
+                                              if (ch$kind == 0L) approx[[ch$b]] else none,
+                                              if (!is.na(ch$scale)) approx[[ch$scale]] else none, shown, ch$kind, pack_fix_tol)
+    list(check = rep(i - 1L, nrow(k)), job = k[, 1], row = k[, 2], d1 = at(cols[[ch$a]], k),
+         d2 = if (ch$kind == 0L) at(cols[[ch$b]], k) else rep(NA_real_, nrow(k)))
+  })
+  lapply(setNames(nm = c("check", "job", "row", "d1", "d2")), function(n) unlist(lapply(parts, `[[`, n)))
+}
+
+# One table's display fixes from its candidates (pack_fix_scan_cpp(), pack_fix_scan_matrices(): the
+# cells whose text an approximation of the CSV can't settle, with the reader's values) and
+# exact(row, job, columns): the CSVs' values of cells (1-based; vectors per column). fix_cols: the
+# columns fixes are numbered by; N rows, J jobs. Returns list(fix = bytes, fixes = count).
+pack_table_fixes <- function(cand, checks, exact, fix_cols, N, J) {
+  key <- cand$job * N + cand$row
+  cells <- !duplicated(key)
+  ex <- exact(cand$row[cells] + 1L, cand$job[cells] + 1L, unique(c(checks$a, checks$b[!is.na(checks$b)])))
+  ci <- match(key, key[cells])
+  one <- function(v) matrix(v, length(v), 1)
+  job <- integer(0); col <- integer(0); row <- integer(0); value <- numeric(0)
+  for (i in seq_len(nrow(checks))) {
+    kind <- checks$kind[i]
+    a <- checks$a[i]
+    k <- which(cand$check == i - 1L)
+    if (!length(k)) next
+    if (kind == 0L) {
+      b <- checks$b[i]
+      em <- ex[[a]][ci[k]]
+      ef <- ex[[b]][ci[k]]
+      # Counts below 1e-6 are floating-point noise around 0 (the CSVs' sign of it can differ from the
+      # interpolated runs'); the website clamps negatives to 0, so they are fixed as 0, which sums with
+      # the other sex exactly as the CSVs' did.
+      em[abs(em) < 1e-6] <- 0
+      ef[abs(ef) < 1e-6] <- 0
+      x <- .pack_kernel$pack_fix_counts_cpp(one(cand$d1[k]), one(cand$d2[k]), one(em), one(ef), rep(TRUE, length(k)))
+      cell <- x[, 3] + 1L
+      job <- c(job, cand$job[k][cell]); row <- c(row, cand$row[k][cell])
+      col <- c(col, match(c(a, b), fix_cols)[x[, 2] + 1L] - 1L)
+      value <- c(value, ifelse(x[, 2] == 0L, em[cell], ef[cell]))
+    } else {
+      e <- ex[[a]][ci[k]]
+      f <- .pack_kernel$pack_fix_percent_cpp(one(cand$d1[k]), one(e), rep(TRUE, length(k)), kind)
+      cell <- f[, 2] + 1L
+      job <- c(job, cand$job[k][cell]); row <- c(row, cand$row[k][cell])
+      col <- c(col, rep(match(a, fix_cols) - 1L, length(cell)))
+      value <- c(value, e[cell])
+    }
   }
-  value <- vapply(seq_len(nrow(fx)), function(i) ref[[fx$col[i] + 1L]][fx$row[i] + 1L, fx$job[i] + 1L], numeric(1))
-  list(fix = pack_encode_fixes(fx$job, fx$col * N + fx$row, value, J), fixes = nrow(fx))
+  list(fix = pack_encode_fixes(job, col * N + row, value, J), fixes = length(job))
 }
 
 # Tables of an area in decoding order (the deaths table before the life-years derived from it).
@@ -1064,23 +1115,61 @@ pack_table_order <- function(area) {
   tn
 }
 
-# Adds display fixes to an area's fit (pack_area()). labels[[group]][[table]]: the table's CSV key
-# columns; refs[[group]][[table]]: per job the CSV's values (value columns and, for prevalence, the
-# diff columns), as printed (6 significant figures). Each table gets fix (bytes) and fixes (count).
-pack_fix_area <- function(area, labels, refs, opts) {
+# Where the reader gets each column of a table (areaColumns()): src 0 a fitted block of full (blk),
+# 1 a static column (statics: its decoded values on lab's rows), 2 baseline - diff (base, diff:
+# indices in cns). 0-based, for pack_fix_scan_cpp().
+pack_fix_sources <- function(area, t, f, lab, opts, cns) {
+  st <- area$static[[t]]
+  out <- list(src = integer(0), blk = integer(0), base = integer(0), diff = integer(0), statics = vector("list", length(cns)))
+  m <- NULL
+  for (i in seq_along(cns)) {
+    cn <- cns[i]
+    s <- 0L; b <- -1L; d <- -1L; k <- -1L
+    if (cn %in% f$fitted) {
+      k <- match(cn, f$fitted) - 1L
+    } else if (!is.null(st) && cn %in% st$columns && !startsWith(cn, "le:")) {
+      s <- 1L
+      if (is.null(m)) m <- match(paste(lab$year, lab$age, lab$cohort), paste(st$labels$year, st$labels$age, st$labels$cohort))
+      out$statics[[i]] <- pack_decoded_signed(st$values[m, cn], opts$q_fine)
+    } else if (endsWith(cn, "_policy")) {
+      s <- 2L
+      b <- match(sub("_policy$", "_baseline", cn), cns) - 1L
+      d <- match(sub("_policy$", "_diff", cn), cns) - 1L
+      if (is.na(b) || is.na(d) || b < 0 || d < 0) stop("no baseline or diff for ", cn)
+    } else {
+      stop("no source for column ", cn, " of ", t)
+    }
+    out$src[i] <- s; out$blk[i] <- k; out$base[i] <- b; out$diff[i] <- d
+  }
+  out
+}
+
+# Adds display fixes to an area's fit (pack_area()). refs(group, table): the table's CSV values,
+# as list(labels = CSV key columns; vals = per node its values matrix, rows = labels' rows in it,
+# columns(names) = list(a, b) their 0-based columns in it (b: subtracted, or -1), W = jobs x nodes:
+# each job's approximate CSV values are the node values times W, within pack_fix_tol; exact(rows,
+# jobs, columns) = per column the values of those cells as printed (6 significant figures)); rows
+# index labels. Each table gets fix (bytes) and fixes (count).
+pack_fix_area <- function(area, refs, opts) {
   for (g in names(area$groups)) {
     dec <- list()
     for (t in pack_table_order(area)) {
       f <- area$groups[[g]][[t]]
       kc <- f$layout$keep[f$layout$canon]
+      N <- length(f$layout$canon)
       full <- pack_decode_full(f, opts, dec, area$le, area$pair)
       dec[[t]] <- list(full = full, layout = f$layout, fitted = f$fitted)
-      lab <- labels[[g]][[t]][kc, , drop = FALSE]
-      cols <- pack_area_columns(area, t, f, full, lab, opts)
+      r <- refs(g, t)
+      lab <- r$labels[kc, , drop = FALSE]
       fix_cols <- c(f$spec$output, f$spec$diff)
-      M <- do.call(cbind, lapply(refs[[g]][[t]], function(v) v[kc, fix_cols, drop = FALSE]))
-      ref <- lapply(setNames(seq_along(fix_cols), fix_cols), function(i) M[, seq(i, by = length(fix_cols), length.out = f$jobs), drop = FALSE])
-      fx <- pack_table_fixes(cols, ref, f$spec, pack_shown_rows(lab, g, opts))
+      checks <- pack_fix_checks(f$spec)
+      src <- pack_fix_sources(area, t, f, lab, opts, fix_cols)
+      nc <- r$columns(fix_cols)
+      # The approximation is the CSVs' value before their rounding to 6 significant figures (tol -1).
+      cand <- .pack_kernel$pack_fix_scan_cpp(full, N, src$src, src$blk, src$base, src$diff, src$statics, r$vals, r$rows[kc], nc$a, nc$b, r$W,
+                                             pack_shown_rows(lab, g, opts), checks$kind, match(checks$a, fix_cols) - 1L,
+                                             match(checks$b, fix_cols, 0L) - 1L, match(checks$scale, fix_cols, 0L) - 1L, -1)
+      fx <- pack_table_fixes(cand, checks, function(i, j, cn) r$exact(kc[i], j, cn), fix_cols, N, f$jobs)
       area$groups[[g]][[t]][c("fix", "fixes")] <- fx
     }
   }
@@ -1096,57 +1185,75 @@ pack_layout_keys <- function(lay) {
 }
 
 # Display fixes for the US the reader builds from the states (derivedUsColumns(): deaths and lyg
-# summed, results weighted by population), for one group. areas: the states' fits (with
-# pack_fix_area()'s inputs); labels[[table]]: CSV key columns; refs[[table]]: per US tag its CSV
-# values; tags[[table]]: the US tags in the header's order; weights[[state]]: list(male, female) on
-# the union static results rows (as pack_write() stores them). Returns per table list(fix, fixes).
-pack_us_fixes <- function(areas, g, labels, refs, tags, weights, opts) {
+# summed, results weighted by population), for one group. areas: the states' fits; refs: the US
+# CSVs' values as list(labels[[table]] = CSV key columns, approx(table, rows, columns),
+# exact(table, rows, tags, columns)) (see pack_fix_area()), tags (columns) in tags[[table]]'s
+# order, the header's; weights[[state]]: list(male, female) on the union static results rows (as
+# pack_write() stores them). Returns per table list(fix, fixes).
+pack_us_fixes <- function(areas, g, refs, tags, weights, opts) {
   ref_area <- areas[[1]]
   tn <- pack_table_order(ref_area)
   # Every area has the same series (pack_write() checks), so the same row keys.
   labs <- lapply(setNames(nm = tn), function(t) pack_layout_keys(ref_area$groups[[g]][[t]]$layout))
-  acc <- list()
+  u <- ref_area$static$results$labels
+  # Per table and column, each state's values on its own jobs (rows x jobs; a static column rows x
+  # 1), the US tags' jobs and, for results, the population weights as the reader decodes them.
+  X <- list(); jobs <- list(); wts <- list()
   for (st in names(areas)) {
     a <- areas[[st]]
     dec <- list()
     for (t in tn) {
       f <- a$groups[[g]][[t]]
-      lay <- f$layout
-      N <- length(lay$canon)
+      N <- length(f$layout$canon)
       full <- pack_decode_full(f, opts, dec, a$le, a$pair)
-      dec[[t]] <- list(full = full, layout = lay, fitted = f$fitted)
+      dec[[t]] <- list(full = full, layout = f$layout, fitted = f$fitted)
       lab <- labs[[t]]
-      cols <- pack_area_columns(a, t, f, full, lab, opts)
-      job <- a$tag_job[[t]][match(tags[[t]], a$tags[[t]])] + 1L
-      if (!length(f$spec$pairs)) {
-        for (cn in f$spec$output) acc[[t]][[cn]] <- (if (is.null(acc[[t]][[cn]])) 0 else acc[[t]][[cn]]) + cols[[cn]][, job, drop = FALSE]
-      } else {
-        u <- ref_area$static$results$labels
+      cns <- if (length(f$spec$pairs)) paste0(rep(c("males", "females"), each = 2), c("_baseline", "_diff")) else f$spec$output
+      src <- pack_fix_sources(a, t, f, lab, opts, cns)
+      job <- a$tag_job[[t]][match(tags[[t]], a$tags[[t]])]
+      for (i in seq_along(cns)) {
+        if (src$src[i] == 0L) {
+          X[[t]][[cns[i]]][[st]] <- full[src$blk[i] * N + seq_len(N), , drop = FALSE]
+          jobs[[t]][[cns[i]]][[st]] <- job
+        } else if (src$src[i] == 1L) {
+          X[[t]][[cns[i]]][[st]] <- matrix(src$statics[[i]], N, 1)
+          jobs[[t]][[cns[i]]][[st]] <- integer(length(job))
+        } else {
+          stop("pack_us_fixes: ", cns[i], " is neither fitted nor static")
+        }
+      }
+      if (length(f$spec$pairs)) {
         m <- match(paste(lab$year, lab$age, lab$cohort), paste(u$year, u$age, u$cohort))
         for (sx in c("males", "females")) {
           w <- pack_decoded_signed(weights[[st]][[if (sx == "males") "male" else "female"]][m], opts$q_fine)
           w[!(w > 0)] <- 0
-          b <- cols[[paste0(sx, "_baseline")]][, job, drop = FALSE]
-          d <- cols[[paste0(sx, "_diff")]][, job, drop = FALSE]
-          for (k in c("b", "d", "w")) if (is.null(acc[[t]][[paste(sx, k)]])) acc[[t]][[paste(sx, k)]] <- 0
-          acc[[t]][[paste(sx, "b")]] <- acc[[t]][[paste(sx, "b")]] + w * b
-          acc[[t]][[paste(sx, "d")]] <- acc[[t]][[paste(sx, "d")]] + w * d
-          acc[[t]][[paste(sx, "w")]] <- acc[[t]][[paste(sx, "w")]] + matrix(w, length(w), length(job))
+          wts[[t]][[sx]][[st]] <- w
         }
       }
     }
   }
+  # Summed over the states in order, as derivedUsColumns() does (deaths, lyg; results weighted).
+  acc <- function(t, cn, w = NULL) .pack_kernel$pack_us_accumulate_cpp(unname(X[[t]][[cn]]), unname(jobs[[t]][[cn]]), w, length(tags[[t]]), FALSE)
   ratio <- function(a, b) ifelse(b > 0, a / b, 0)
   out <- list()
   for (t in tn) {
     f <- ref_area$groups[[g]][[t]]
     # The US CSV rows by key (the US results files have their own row order).
     lab <- labs[[t]]
-    kc <- match(do.call(paste, lab), do.call(paste, labels[[t]][names(lab)]))
+    N <- nrow(lab)
+    T <- length(tags[[t]])
+    kc <- match(do.call(paste, lab), do.call(paste, refs$labels[[t]][names(lab)]))
     if (anyNA(kc)) stop("US rows missing for ", t)
-    cols <- acc[[t]]
-    if (length(f$spec$pairs)) {
-      x <- acc[[t]]
+    if (!length(f$spec$pairs)) {
+      cols <- lapply(setNames(nm = f$spec$output), function(cn) acc(t, cn))
+    } else {
+      x <- list()
+      for (sx in c("males", "females")) {
+        w <- unname(wts[[t]][[sx]])
+        x[[paste(sx, "b")]] <- acc(t, paste0(sx, "_baseline"), w)
+        x[[paste(sx, "d")]] <- acc(t, paste0(sx, "_diff"), w)
+        x[[paste(sx, "w")]] <- matrix(Reduce(`+`, w, 0), N, T)
+      }
       cols <- list()
       for (sx in c("males", "females", "both")) {
         if (sx == "both") {
@@ -1162,10 +1269,11 @@ pack_us_fixes <- function(areas, g, labels, refs, tags, weights, opts) {
         cols[[paste0(sx, "_policy")]] <- b - d
       }
     }
-    ref <- lapply(setNames(nm = c(f$spec$output, f$spec$diff)), function(cn) {
-      matrix(vapply(refs[[t]], function(v) v[kc, cn], numeric(length(kc))), length(kc), length(tags[[t]]))
-    })
-    out[[t]] <- pack_table_fixes(cols, ref, f$spec, pack_shown_rows(lab, g, opts))
+    fix_cols <- c(f$spec$output, f$spec$diff)
+    checks <- pack_fix_checks(f$spec)
+    approx <- lapply(refs$approx(t, NULL, fix_cols), function(m) m[kc, , drop = FALSE])
+    cand <- pack_fix_scan_matrices(cols, approx, checks, pack_shown_rows(lab, g, opts))
+    out[[t]] <- pack_table_fixes(cand, checks, function(i, j, cn) refs$exact(t, kc[i], j, cn), fix_cols, N, T)
   }
   out
 }

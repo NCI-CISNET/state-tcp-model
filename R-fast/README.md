@@ -2,7 +2,7 @@
 
 A fast reimplementation of the cigarette-tax analysis in `R/`. It produces the same outputs from the same inputs:
 
-- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro with 10 workers, writing the packed TCP tool data takes about 5 s: 0.4 s to start, about 3 s for the model (at 6 tax levels per state, see below), each state's packing fit and its display fixes, and 1.6 s for the US's fixes and writing the files. Every number the website shows is then the CSVs' (below). The script restarts itself once with a larger R vector heap (`R_VSIZE=512M`; R reads it only at startup; the restart costs ~0.1 s), so the workers collect garbage less often (~0.5 s faster); set `R_VSIZE` yourself to choose another size. The first run on a machine takes longer, as it also compiles the C++ kernels (`lib/cohort_kernel.cpp`, `lib/pack_kernel.cpp`; a few seconds), byte-compiles the `lib/` files (1 s; `source_compiled()` in `lib/packages.R`, so the forked workers don't each compile them again), unpacks the model inputs' YSQ arrays (~230 MB) and builds the US population weights from their CSV (3 s); all are kept in the user cache for later runs. Writing the 98,280 per-tag CSVs as well runs all 843 scenarios × 7 policy years and takes longer. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
+- **`run_tax_grid.R`** writes the TCP tool files for the price-per-pack × added-tax grid for every state and the US. On a 12-core M3 Pro with 10 workers, writing the packed TCP tool data takes about 5 s: 0.4 s to start, about 3 s for the model (at 6 tax levels per state, see below), each state's packing fit and its display fixes, and 1.6 s for the US's fixes and writing the files. Every number the website shows is then the CSVs' (below). The script restarts itself once with a larger R vector heap (`R_VSIZE=1G`; R reads it only at startup; the restart costs ~0.1 s), so the workers collect garbage less often (~0.5 s faster); set `R_VSIZE` yourself to choose another size. The first run on a machine takes longer, as it also compiles the C++ kernels (`lib/cohort_kernel.cpp`, `lib/pack_kernel.cpp`; a few seconds), byte-compiles the `lib/` files (1 s; `source_compiled()` in `lib/packages.R`, so the forked workers don't each compile them again), unpacks the model inputs' YSQ arrays (~230 MB) and builds the US population weights from their CSV (3 s); all are kept in the user cache for later runs. Writing the 98,280 per-tag CSVs as well runs all 843 scenarios × 7 policy years and takes longer. The original pipeline needed `R/03_main_analysis.R`, then `processing.ipynb`, then `update_us_results.py`, an estimated 19 hours on the same machine.
 - **`run_tax_figures.R`** runs the no-policy baseline and the +$1 to +$5 tax runs, then draws the tax figures from `R/04_visualization_policy_specific.R` for the US and every state, as SVGs with an `index.html` page showing them all. Each state's prevalence figures also show the US in grey. This takes about 20 s.
   - The US is all states together, each with its own tax increase. Deaths and life-years are summed over states, and prevalence is weighted by each state's census population.
 
@@ -79,7 +79,14 @@ same double the CSV gave. The US, which the browser builds from the states, gets
 against the US CSVs (`pack_us_fixes()`), computed while each policy year's file is written. About
 98,000 values (0.03%) are fixed, 0.5 MB before gzip, +0.08 MB in the files. The CSV values come
 from the interpolated runs, so this needs 6 levels (above), and the US's from the states' scenarios
-as the US CSVs are built (`us_tables()`). `coef_basis: fit` fits
+as the US CSVs are built (`us_terms()`, `us_results_values()`). Most values don't need the CSV's
+exact value to decide: an approximation (the node runs times the job's interpolation weights,
+before the CSVs' rounding to 6 significant figures) settles every cell whose text can't change
+within that rounding of it (half a unit of the 6th digit; 2e-5 relative for the US, whose CSVs
+round each state first). One C++ pass per table (`pack_fix_scan_cpp()`) checks every cell from
+the decoded fit and the node runs without building value matrices; only the ~0.3% left (~3% for
+the US) get their exact CSV value (`pack_interp_cells_cpp()`: the same doubles as the CSV path).
+The US's decoded values are the states' summed in C++ (`pack_us_accumulate_cpp()`). `coef_basis: fit` fits
 the interpolated scenarios instead.
 
 `tools/pack_csv_tree.R` packs any policy's existing CSV tree (taxes, air laws, T21, expenditure,

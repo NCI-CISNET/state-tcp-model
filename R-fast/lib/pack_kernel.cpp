@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <vector>
 #include <Rmath.h>
 using namespace Rcpp;
 
@@ -583,6 +585,194 @@ IntegerMatrix pack_fix_percent_cpp(NumericMatrix d, NumericMatrix r, LogicalVect
   IntegerMatrix res(out.size() / 2, 2);
   for (size_t k = 0; k < out.size() / 2; k++) { res(k, 0) = out[2 * k]; res(k, 1) = out[2 * k + 1]; }
   return res;
+}
+
+// The cells that need the CSV value to decide (pack_table_fixes()): every other cell keeps its
+// text. a: an approximate CSV value (within tol x max(|a|, scale) + 1e-9 of it, e.g. before the
+// CSVs' rounding to 6 significant figures; tol < 0: see unstable()); d: the reader's. A cell is a candidate when the texts
+// of d and a differ, d is at a rounding tie, or a text changes within that distance of a. Counts
+// (kind 0, abbreviateHero): males and females, and their sum, per cell. Percents (kind 1 or 2
+// decimals): one value; scale widens the distance, for differences of rounded values.
+namespace dispfix {
+static inline double kind_key(int kind, double x, bool* near) { return kind == 0 ? hero_key(x, near) : fixed_n(x * 100, kind, near); }
+// Whether a's text can change within its distance (texts only grow with the value). tol < 0: a
+// differs from the CSV value by its rounding to 6 significant figures only (and the order of
+// sums): at most half a unit of the 6th digit, 5e-6 |a|, plus 2e-6 for counts (whose values below
+// 1e-6 are fixed as 0).
+static inline bool unstable(int kind, double a, double s, double tol) {
+  const double ab = std::fabs(a);
+  const double h = tol < 0 ? 5.001e-6 * ab + (kind == 0 ? 2e-6 : 1e-9) : tol * std::max(ab, std::fabs(s)) + 1e-9;
+  const double x = pos(a);
+  return kind_key(kind, pos(x - h), nullptr) != kind_key(kind, x + h, nullptr);
+}
+static inline bool cand_counts(double dm, double df, double am, double af, double tol) {
+  const double m = pos(dm), f = pos(df), M = pos(am), F = pos(af);
+  bool nm = false, nf = false, ns = false;
+  return hero_key(m, &nm) != hero_key(M) || hero_key(f, &nf) != hero_key(F) || hero_key(m + f, &ns) != hero_key(M + F) ||
+         nm || nf || ns || unstable(0, am, 0, tol) || unstable(0, af, 0, tol) || unstable(0, M + F, 0, tol);
+}
+static inline bool cand_percent(int kind, double d, double a, double s, double tol) {
+  bool nd = false;
+  return kind_key(kind, pos(d), &nd) != kind_key(kind, pos(a), nullptr) || nd || unstable(kind, a, s, tol);
+}
+}  // namespace dispfix
+
+// The candidates of one check over matrices (rows x jobs): counts (kind 0) dm/am males, df/af
+// females; percents dm/am, scale (or an empty matrix). Returns (job, row), 0-based.
+// [[Rcpp::export]]
+IntegerMatrix pack_fix_candidates_cpp(NumericMatrix dm, NumericMatrix df, NumericMatrix am, NumericMatrix af,
+                                      NumericMatrix scale, LogicalVector shown, int kind, double tol) {
+  using namespace dispfix;
+  const int n = dm.nrow(), J = dm.ncol();
+  const bool has_scale = scale.nrow() == n && scale.ncol() == J;
+  std::vector<int> out;
+  for (int j = 0; j < J; j++) {
+    for (int i = 0; i < n; i++) {
+      if (!shown[i]) continue;
+      const bool cand = kind == 0 ? cand_counts(dm(i, j), df(i, j), am(i, j), af(i, j), tol)
+                                  : cand_percent(kind, dm(i, j), am(i, j), has_scale ? scale(i, j) : 0, tol);
+      if (cand) { out.push_back(j); out.push_back(i); }
+    }
+  }
+  IntegerMatrix res(out.size() / 2, 2);
+  for (size_t k = 0; k < out.size() / 2; k++) { res(k, 0) = out[2 * k]; res(k, 1) = out[2 * k + 1]; }
+  return res;
+}
+
+// The same checks over one fitted table of a state without its value matrices (pack_fix_area()).
+// Column c's reader value at (row i, job j): src 0 full(blk[c] x n + i, j) (pack_decode_full());
+// 1 statics[c][i]; 2 value(base[c]) - value(diff[c]) (policy = baseline - diff; those two are
+// src 0 or 1). Its approximate CSV value: sum_k (vals[k](rows[i], acol[c]) [- vals[k](rows[i],
+// bcol[c]) when bcol[c] >= 0]) x W(j, k): the node runs (rows 1-based, columns 0-based). A row
+// with a missing (NA) node value in any column is skipped, as are rows not shown. Checks: kind,
+// columns a and b (counts) and scale (or -1), 0-based. Returns list(check, job, row, d1, d2): the
+// candidates and their reader values.
+// [[Rcpp::export]]
+List pack_fix_scan_cpp(NumericMatrix full, int n, IntegerVector src, IntegerVector blk, IntegerVector base, IntegerVector diff,
+                       List statics, List vals, IntegerVector rows, IntegerVector acol, IntegerVector bcol, NumericMatrix W,
+                       LogicalVector shown, IntegerVector kind, IntegerVector ca, IntegerVector cb, IntegerVector cs, double tol) {
+  using namespace dispfix;
+  const int C = src.size(), J = W.nrow(), K = W.ncol();
+  if (vals.size() != K) stop("pack_fix_scan_cpp: %d node tables for %d weights", vals.size(), K);
+  if (rows.size() != n) stop("pack_fix_scan_cpp: rows");
+  std::vector<const double*> st(C, nullptr), v(K);
+  for (int c = 0; c < C; c++) if (src[c] == 1) st[c] = REAL(statics[c]);
+  int nr = 0;
+  for (int k = 0; k < K; k++) { NumericMatrix m = vals[k]; v[k] = REAL(m); nr = m.nrow(); }
+  const double* F = REAL(full);
+  const size_t fr = full.nrow();
+  const double* w = REAL(W);
+  auto plain = [&](int c, int i, int j) -> double {
+    return src[c] == 0 ? F[(size_t)j * fr + (size_t)blk[c] * n + i] : st[c][i];
+  };
+  auto value = [&](int c, int i, int j) -> double {
+    return src[c] == 2 ? plain(base[c], i, j) - plain(diff[c], i, j) : plain(c, i, j);
+  };
+  // Per row and column, the node values (a - b), so each cell's approximation is one dot product.
+  std::vector<double> nv((size_t)C * n * K);
+  std::vector<char> ok(n);
+  for (int i = 0; i < n; i++) {
+    bool good = shown[i];
+    const size_t r = rows[i] - 1;
+    for (int c = 0; c < C && good; c++) {
+      for (int k = 0; k < K; k++) {
+        double x = v[k][(size_t)acol[c] * nr + r];
+        if (bcol[c] >= 0) x -= v[k][(size_t)bcol[c] * nr + r];
+        if (ISNAN(x)) { good = false; break; }
+        nv[((size_t)c * n + i) * K + k] = x;
+      }
+    }
+    ok[i] = good;
+  }
+  auto approx = [&](int c, int i, int j) {
+    const double* x = &nv[((size_t)c * n + i) * K];
+    double s = 0;
+    for (int k = 0; k < K; k++) s += x[k] * w[(size_t)k * J + j];
+    return s;
+  };
+  std::vector<int> oc, oj, oi;
+  std::vector<double> d1, d2;
+  for (int x = 0; x < kind.size(); x++) {
+    const int a = ca[x], b = cb[x], sc = cs[x], kd = kind[x];
+    for (int j = 0; j < J; j++) {
+      for (int i = 0; i < n; i++) {
+        if (!ok[i]) continue;
+        const double da = value(a, i, j);
+        double db = NA_REAL;
+        bool cand;
+        if (kd == 0) {
+          db = value(b, i, j);
+          cand = cand_counts(da, db, approx(a, i, j), approx(b, i, j), tol);
+        } else {
+          cand = cand_percent(kd, da, approx(a, i, j), sc >= 0 ? approx(sc, i, j) : 0, tol);
+        }
+        if (cand) { oc.push_back(x); oj.push_back(j); oi.push_back(i); d1.push_back(da); d2.push_back(db); }
+      }
+    }
+  }
+  return List::create(_["check"] = wrap(oc), _["job"] = wrap(oj), _["row"] = wrap(oi), _["d1"] = wrap(d1), _["d2"] = wrap(d2));
+}
+
+// Interpolated values at cells (rows, jobs; 1-based) as interp_jobs() computes them: vals[0] x
+// W(j, 0), then + vals[k] x W(j, k), each product and sum rounded to double (no fused
+// multiply-add), so the same doubles. Column a, minus column b when b >= 0 (0-based); rounded to
+// digits significant figures as R's signif() unless digits is Inf.
+// [[Rcpp::export]]
+NumericVector pack_interp_cells_cpp(List vals, NumericMatrix W, IntegerVector rows, IntegerVector jobs, int a, int b, double digits) {
+  const int K = vals.size(), n = rows.size();
+  if (W.ncol() != K) stop("pack_interp_cells_cpp: W has %d columns for %d nodes", W.ncol(), K);
+  std::vector<const double*> v(K);
+  int nr = -1;
+  for (int k = 0; k < K; k++) { NumericMatrix m = vals[k]; v[k] = REAL(m); nr = m.nrow(); }
+  NumericVector out(n);
+  auto cell = [&](int col, int r, int j) {
+    volatile double s = v[0][(size_t)col * nr + r] * W(j, 0);
+    for (int k = 1; k < K; k++) { volatile double t = v[k][(size_t)col * nr + r] * W(j, k); s = s + t; }
+    return (double)s;
+  };
+  for (int x = 0; x < n; x++) {
+    const int r = rows[x] - 1, j = jobs[x] - 1;
+    double y = cell(a, r, j);
+    if (b >= 0) { volatile double z = y - cell(b, r, j); y = z; }
+    out[x] = std::isfinite(digits) ? signif1(y, digits) : y;
+  }
+  return out;
+}
+
+// The US's sum over states (list order) of each state's job columns for every US tag: out(i, t) =
+// sum_s [w_s(i) x] X_s(i, job_s(t)) (job 0-based). As R adds them one state at a time: the same
+// doubles. na_skip: a missing value (NA) is left out of the sum, and a cell missing in every state
+// is NA (add_fill()). w: a list of vectors or NULL.
+// [[Rcpp::export]]
+NumericMatrix pack_us_accumulate_cpp(List X, List jobs, Nullable<List> w, int T, bool na_skip) {
+  const int S = X.size();
+  if (!S) stop("pack_us_accumulate_cpp: no states");
+  const int n = Rf_nrows(X[0]);
+  NumericMatrix out(n, T);
+  std::vector<int> seen(na_skip ? (size_t)n * T : 0, 0);
+  List wl = w.isNotNull() ? List(w.get()) : List();
+  for (int s = 0; s < S; s++) {
+    NumericMatrix x = X[s];
+    IntegerVector jb = jobs[s];
+    if (x.nrow() != n || jb.size() != T) stop("pack_us_accumulate_cpp: state %d's shape", s);
+    const double* ws = w.isNotNull() ? REAL(wl[s]) : nullptr;
+    for (int t = 0; t < T; t++) {
+      const double* col = &x(0, jb[t]);
+      double* o = &out(0, t);
+      for (int i = 0; i < n; i++) {
+        double v = col[i];
+        if (ws) { volatile double p = ws[i] * v; v = p; }
+        if (na_skip) {
+          if (ISNAN(v)) continue;
+          seen[(size_t)t * n + i] = 1;
+        }
+        volatile double sum = o[i] + v;
+        o[i] = sum;
+      }
+    }
+  }
+  if (na_skip) for (size_t k = 0; k < seen.size(); k++) if (!seen[k]) out[k] = NA_REAL;
+  return out;
 }
 
 // For tests: the keys above (kind 0 = abbreviateHero, 1 = percent .1f, 2 = percent .2f).
