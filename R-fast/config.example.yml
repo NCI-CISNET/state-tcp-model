@@ -28,7 +28,7 @@ grid:
   coef_target: compact     # packed files: compact (~3.3 MB; with coef_fix every displayed number is the CSVs') or display (what the website shows, ~2.2 MB, ~2.5 s slower)
   interp: on               # packed-only runs: model at a few tax levels per state, the rest interpolated
   # interp_levels: 6       # default 6 for compact with coef_fix (within 2e-7%; 4: 0.0006%), 3 for display (0.026%)
-  # coef_fix: true          # compact: store the values whose displayed text would differ from the CSVs' (~+0.08 MB, ~+2.5 s)
+  # coef_fix: true          # compact: store the values whose displayed text would differ from the CSVs' (~+0.08 MB, ~+1.6 s)
   # coef_basis: nodes       # compact with interpolation: fit the 4 tax-level runs, not every scenario (faster, about as accurate); fit to fit every scenario
   kernel: on               # compiled C++ kernel (off: pure R, same results, slower)
 
