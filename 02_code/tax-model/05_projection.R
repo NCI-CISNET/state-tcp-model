@@ -94,7 +94,9 @@ proj_summary <- function(prev_df, rev_input, scenario, tax, inflation, intensity
   
   midpoint_price <- (df$base_price + df$policy_price) / 2
   price_change <- df$tax_increase_dollar_effective / midpoint_price
-  df$avg_cpd_proj <- df$avg_cpd * (1 + intensity_elasticities[df$AGE + 1L] * price_change)
+  # df$avg_cpd_proj <- df$avg_cpd * (1 + intensity_elasticities[df$AGE + 1L] * price_change)
+  cpd_pct_change <- intensity_elasticities[df$AGE + 1L] * price_change
+  df$avg_cpd_proj <- df$avg_cpd * ((2 + cpd_pct_change) / (2 - cpd_pct_change)) # Arc elasticity
   
   revenue <- revenue_calc(df$smokers, df$avg_cpd_proj, df$state_tax_rate_dollar_proj)
   df$cigarette_packs_smoked_total <- revenue$total_packs

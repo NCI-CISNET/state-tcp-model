@@ -462,9 +462,15 @@ tax_effectCalculation <- function(initprice, tax, startbc = 1908, endyear = 2200
     newprice <- initprice + tax * inflation
     pricechange <- (newprice - initprice) / ((newprice + initprice) / 2)
     
-    m.initiation.effect[, j] <- 1 + pricechange * init_elasticities
+    # m.initiation.effect[, j] <- 1 + pricechange * init_elasticities
     # Positive cessation elasticities increase quitting after a tax increase.
-    m.cessation.effect[, j] <- 1 + pricechange * cess_elasticities * (1 - cesdecay)^time
+    # m.cessation.effect[, j] <- 1 + pricechange * cess_elasticities * (1 - cesdecay)^time
+    
+    init_pct <- pricechange * init_elasticities
+    cess_pct <- -pricechange * cess_elasticities * (1 - cesdecay) ^ time
+    
+    m.initiation.effect[, j] <- (2 + init_pct) / (2 - init_pct) # Arc elasticity
+    m.cessation.effect[, j] <- (2 + cess_pct) / (2 - cess_pct)
   }
   
   list(
