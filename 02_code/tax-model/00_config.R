@@ -1,17 +1,19 @@
-repo_root <- "/Users/wangmengyao/Desktop/Github/tax-modeling"
+repo_root <- normalizePath(".")
 
 input_root <- file.path(repo_root, "01_input_data")
 raw_input_root <- file.path(input_root, "data-raw")
 state_input_root <- file.path(input_root, "data", "state_inputs")
 data_output_dir <- file.path(repo_root, "03_output")
+intermediate_dir <- file.path(data_output_dir, "intermediate")
 model_output_dir <- file.path(data_output_dir, "model_objects")
-validation_model_dir <- file.path(model_output_dir, "validation")
-model_validation_dir <- file.path(data_output_dir, "model_validation")
+validation_dir <- file.path(data_output_dir, "validation")
+manuscript_dir <- file.path(data_output_dir, "manuscript")
 
 dir.create(data_output_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(model_output_dir, recursive = TRUE, showWarnings = FALSE)
-dir.create(validation_model_dir, recursive = TRUE, showWarnings = FALSE)
-dir.create(model_validation_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(intermediate_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(validation_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(manuscript_dir, recursive = TRUE, showWarnings = FALSE)
 
 startbc <- 1908L
 endbc <- 2100L
@@ -29,7 +31,19 @@ seer_age_85_plus_weights <- c(
   0.028, 0.021, 0.015, 0.011, 0.026
 )
 
+# Projection years are fiscal-year labels. Indexing preserves the real
+# increment; without indexing its real value retains 97% each year.
+year_min <- 2010L
+price_year <- 2025L
+scaling_year <- 2025L
+year_max <- 2035L
+population_growth_start_year <- 2025L
+population_growth_base_year <- 2030L
+policy_year_default <- 2028L
+tax_increases <- c(1, 2)
 inflation_adjustment_rate <- 0.97
+cessation_effect_decay <- 0.20
+cpd_category_values <- c(2.5, 10, 20, 30, 40, 50)
 
 # Values outside each mechanism's age range are zero, including interval endpoints.
 age_elasticities <- function(ages, estimate, interval) {
@@ -41,9 +55,9 @@ age_elasticities <- function(ages, estimate, interval) {
 }
 init_elasticities <- age_elasticities(18:25, -0.423, c(-0.811, -0.036))
 cess_elasticities <- age_elasticities(26:99, 1.11, c(0.405, 1.815))
-intensity_elasticities <- age_elasticities(18:54, -0.150, c(-0.150 - 1.96 * 0.103, -0.150 + 1.96 * 0.103))
-intensity_55_plus <- age_elasticities(55:99, -0.531, c(-0.531 - 1.96 * 0.114, -0.531 + 1.96 * 0.114))
-intensity_elasticities[-1] <- intensity_elasticities[-1] + intensity_55_plus[-1]
+# Apply the smoking intensity response only to ages 55 and older.
+intensity_elasticities <- age_elasticities(55:99, -0.531,
+  c(-0.531 - 1.96 * 0.114, -0.531 + 1.96 * 0.114))
 
 state_lookup <- data.frame(
   state_fips = c(

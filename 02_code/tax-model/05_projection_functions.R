@@ -1,19 +1,13 @@
 # Project state revenue and health outcomes under future tax increases.
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R", local = TRUE)
+source("02_code/tax-model/00_config.R", local = TRUE)
 source(file.path(repo_root, "02_code", "tax-model", "02_model_functions.R"), local = TRUE)
 
 use_packages(c("openxlsx", "data.table"))
 
 price_file <- file.path(input_root, "data_for_tcp_revenue.csv")
 cpd_file <- file.path(input_root, "SHG_08252026.csv")
-population_path <- file.path(data_output_dir, "population.xlsx")
-price_year <- 2025L
-scaling_year <- 2025L
-year_min <- 2010L
-year_max <- 2035L
-policy_year_default <- 2028L
-tax_increases <- c(1.00, 2.00)
+population_path <- file.path(intermediate_dir, "population.xlsx")
 
 # --- Inputs -------------------------------------------------------------
 
@@ -51,7 +45,7 @@ cpd_df <- cpd_long_df(
   states, year_min, year_max
 )
 cpd_df <- cpd_df[!is.na(cpd_df$state_abbr), , drop = FALSE]
-cpd_df$avg_cpd <- as.numeric(as.matrix(cpd_df[, paste0("CAT", 1:6)]) %*% c(2.5, 10, 20, 30, 40, 50))
+cpd_df$avg_cpd <- as.numeric(as.matrix(cpd_df[, paste0("CAT", 1:6)]) %*% cpd_category_values)
 cpd_df$avg_cpd[is.na(cpd_df$avg_cpd) & cpd_df$AGE < 8L] <- 0
 cpd_df <- cpd_df[, c("state_abbr", "sex", "AGE", "Calendar_Year", "avg_cpd")]
 if (anyDuplicated(cpd_df[c("state_abbr", "sex", "AGE", "Calendar_Year")]) ||
@@ -93,7 +87,8 @@ proj_summary <- function(prev_df, rev_input, scenario, tax, inflation, intensity
   
   midpoint_price <- (df$base_price + df$policy_price) / 2
   price_change <- df$tax_increase_dollar_effective / midpoint_price
-  df$avg_cpd_proj <- df$avg_cpd * (1 + intensity_elasticities[df$AGE + 1L] * price_change)
+  cpd_pct_change <- intensity_elasticities[df$AGE + 1L] * price_change
+  df$avg_cpd_proj <- df$avg_cpd * (2 + cpd_pct_change) / (2 - cpd_pct_change)
   
   revenue <- revenue_calc(df$smokers, df$avg_cpd_proj, df$state_tax_rate_dollar_proj)
   df$cigarette_packs_smoked_total <- revenue$total_packs
@@ -141,7 +136,8 @@ mort_summary <- function(mort_df, scenario_name) {
 
 # Run all projection scenarios for one state and tax increase.
 project_state <- function(state_abbr, state_fips, tax,
-                          init_elasticities, cess_elasticities, intensity_elasticities) {
+                          init_elasticities, cess_elasticities, intensity_elasticities,
+                          include_unindexed = TRUE) {
   init_price <- price_df$state_price_per_pack_wt_cent[
     price_df$state_abbr == state_abbr & price_df$Calendar_Year == price_year][1] / 100
   
@@ -158,20 +154,20 @@ project_state <- function(state_abbr, state_fips, tax,
   noinf_effects <- tax_effectCalculation(
     init_price, tax, startbc, endyear, policy_year_default,
     init_elasticities = init_elasticities, cess_elasticities = cess_elasticities,
-    cesdecay = 0.2, apply_inflation_adjustment = FALSE,
+    cesdecay = cessation_effect_decay, apply_inflation_adjustment = FALSE,
     inflation_adjustment_rate = inflation_adjustment_rate
   )
   inf_effects <- tax_effectCalculation(
     init_price, tax, startbc, endyear, policy_year_default,
     init_elasticities = init_elasticities, cess_elasticities = cess_elasticities,
-    cesdecay = 0.2, apply_inflation_adjustment = TRUE,
+    cesdecay = cessation_effect_decay, apply_inflation_adjustment = TRUE,
     inflation_adjustment_rate = inflation_adjustment_rate
   )
   
-  models <- list(
-    model_noinf = runstates(state_fips, noinf_effects$m.initiation.effect, noinf_effects$m.cessation.effect),
-    model_inf = runstates(state_fips, inf_effects$m.initiation.effect, inf_effects$m.cessation.effect)
-  )
+  models <- list(model_noinf = runstates(
+    state_fips, noinf_effects$m.initiation.effect, noinf_effects$m.cessation.effect))
+  if (include_unindexed) models$model_inf <- runstates(
+    state_fips, inf_effects$m.initiation.effect, inf_effects$m.cessation.effect)
   
   # Extract the no-policy baseline embedded in the index = 1 simulation.
   baseline_prev <- list(
@@ -185,10 +181,11 @@ project_state <- function(state_abbr, state_fips, tax,
     baseline = prevalence_long_df(baseline_prev, "baseline", state_fips, state_abbr,
                                   policy_year_default, tax, year_min, year_max),
     model_noinf = prevalence_long_df(models$model_noinf$l_prev_out, "model_noinf", state_fips, state_abbr,
-                                     policy_year_default, tax, year_min, year_max),
-    model_inf = prevalence_long_df(models$model_inf$l_prev_out, "model_inf", state_fips, state_abbr,
-                                   policy_year_default, tax, year_min, year_max)
+                                     policy_year_default, tax, year_min, year_max)
   )
+  if (include_unindexed) prev$model_inf <- prevalence_long_df(
+    models$model_inf$l_prev_out, "model_inf", state_fips, state_abbr,
+    policy_year_default, tax, year_min, year_max)
   
   state_pop <- pop_updates[pop_updates$state_fips == state_fips, ]
   prev <- lapply(prev, update_pop, pop_updates = state_pop)
@@ -223,11 +220,9 @@ project_state <- function(state_abbr, state_fips, tax,
   baseline_mort <- mort_summary(models$model_noinf$df_mort.outputs, "baseline")
   baseline_mort[c("LYG", "LYGcum", "SADsAverted", "SADsAvertedcum")] <- 0
   
-  mortality <- rbind(
-    baseline_mort,
-    mort_summary(models$model_noinf$df_mort.outputs, "model_noinf"),
-    mort_summary(models$model_inf$df_mort.outputs, "model_inf")
-  )
+  mortality <- rbind(baseline_mort, mort_summary(models$model_noinf$df_mort.outputs, "model_noinf"))
+  if (include_unindexed) mortality <- rbind(
+    mortality, mort_summary(models$model_inf$df_mort.outputs, "model_inf"))
   
   list(annual_summary = annual_summary, mort_summary = mortality)
 }

@@ -1,4 +1,4 @@
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R", local = TRUE)
+source("02_code/tax-model/00_config.R", local = TRUE)
 use_packages(c("readxl", "reshape2"))
 
 setwd(input_root)

@@ -1,16 +1,16 @@
 # Build manuscript tables and figures from the projection output.
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R",local = TRUE)
+source("02_code/tax-model/00_config.R",local = TRUE)
 use_packages(c("ggplot2", "gridExtra", "ggrepel", "gtable", "scales"))
 
-table_years <- 2027:2032
+table_years <- (policy_year_default - 1L):(policy_year_default + 4L)
 
 projection_path <- file.path(model_output_dir, "all_projection.rds")
 all_projection <- readRDS(projection_path)
 annual_summary_df <- all_projection$annual_summary
 base_rev <- readRDS(file.path(model_output_dir, "baseline_revenue.rds"))
 reference_year <- max(base_rev$Calendar_Year, na.rm = TRUE)
-manuscript_output_dir <- data_output_dir
+manuscript_output_dir <- manuscript_dir
 dir.create(manuscript_output_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Index 1 keeps the tax increase constant; index 0 applies the 3% annual decay.
@@ -53,14 +53,14 @@ proj_table <- function(value_col, cumulative_col) {
           scenario = label, check.names = FALSE
         )
         row[paste0("FY", table_years)] <- as.list(values)
-        row[[cumulative_col]] <- sum(values[table_years >= 2028L])
+        row[[cumulative_col]] <- sum(values[table_years >= policy_year_default])
         rows[[row_idx]] <<- row
         row_idx <<- row_idx + 1L
       }
       
       add_row("baseline", baseline_values)
       
-      for (tax in c(1, 2)) {
+      for (tax in tax_increases) {
         policy <- annual_summary_df[
           annual_summary_df$state_fips == fips &
             annual_summary_df$scenario == scenario &
@@ -92,8 +92,9 @@ gain_only <- function(df) {
   df
 }
 
-total_col <- "cumulative revenue (FY28-FY32)"
-pc_col <- "cumulative revenue per capita (FY28-FY32)"
+period_label <- sprintf("FY%d-FY%d", policy_year_default, policy_year_default + 4L)
+total_col <- sprintf("cumulative revenue (%s)", period_label)
+pc_col <- sprintf("cumulative revenue per capita (%s)", period_label)
 
 total_revenue_raw <- proj_table("state_revenue_model_scaled", total_col)
 total_revenue <- format_table(total_revenue_raw, total_col, 0)
@@ -170,8 +171,8 @@ state_order <- function(df) {
   state_max$state_abbr[order(state_max$cumulative_gain)]
 }
 
-cumulative_column <- "cumulative revenue (FY28-FY32)"
-per_capita_column <- "cumulative revenue per capita (FY28-FY32)"
+cumulative_column <- total_col
+per_capita_column <- pc_col
 
 absolute_df <- gain_data(concise_revenue_table_raw, cumulative_column, 1e6)
 
@@ -184,13 +185,13 @@ per_capita_df <- gain_data(per_capita_df, per_capita_column)
 combined_plot <- gridExtra::arrangeGrob(
   gain_plot(
     absolute_df, "Absolute cumulative revenue gain",
-    "Cumulative revenue gain, FY2028-FY2032",
+    paste("Cumulative revenue gain,", period_label),
     function(x) paste0("$", format(x, big.mark = ",", trim = TRUE), "M"),
     state_order(absolute_df)
   ),
   gain_plot(
     per_capita_df, "Per-capita cumulative revenue gain",
-    "Cumulative revenue gain per capita, FY2028-FY2032",
+    paste("Cumulative revenue gain per capita,", period_label),
     function(x) paste0("$", format(x, big.mark = ",", trim = TRUE)),
     state_order(per_capita_df)
   ),
@@ -311,7 +312,7 @@ ggplot2::ggsave(file.path(manuscript_output_dir, "supp_state_scatter.png"),
 # --- Four-panel state mock-up -------------------------------------------
 
 panel_states <- state_lookup$state_abbr # Use "PA" for a single-state mock-up.
-panel_table_years <- 2027:2032
+panel_table_years <- (policy_year_default - 1L):(policy_year_default + 4L)
 tbot <- utils::read.csv(file.path(input_root, "data_for_tcp_revenue.csv"))
 panel_labels <- c("Baseline", "$1: Index = 1", "$1: Index = 0",
                   "$2: Index = 1", "$2: Index = 0")
@@ -419,6 +420,12 @@ state_panel <- function(state) {
     rows <- gains[gains$label == label, ]
     rows <- rows[match(panel_table_years, rows$Calendar_Year), ]
     values <- rbind(rows$gain / 1e6, rows$gain / rows$population)
+    five_year <- panel_table_years >= policy_year & panel_table_years < policy_year + 5L
+    cumulative_revenue <- c(
+      sum(rows$state_revenue_model_scaled[five_year]) / 1e6,
+      sum((rows$state_revenue_model_scaled / rows$population)[five_year])
+    )
+    values <- cbind(values, cumulative_revenue)
     values <- matrix(sprintf("$%.1f", values), nrow = 2)
     indexing <- rows$scenario[1] == "model_noinf"
     cbind(Tax = c(if (indexing) paste0("$", rows$tax_increase_dollar[1]) else "", ""),
@@ -427,14 +434,14 @@ state_panel <- function(state) {
   })
   gain_table <- do.call(rbind, gain_rows)
   colnames(gain_table) <- c("Scenario\nTax increase", "Inflation\nindexing", "Measure",
-                           paste0("FY", panel_table_years))
+                           paste0("FY", panel_table_years), "5-year\nrevenue")
   table_grob <- gridExtra::tableGrob(gain_table, rows = NULL, theme = gridExtra::ttheme_minimal(
       base_size = 11, padding = grid::unit(c(6, 1.5), "mm"),
       core = list(bg_params = list(fill = "white", col = NA))
     ))
-  table_grob$widths <- grid::unit(c(1.05, 1.05, 1.25, rep(0.75, length(panel_table_years))), "in")
+  table_grob$widths <- grid::unit(c(0.95, 0.9, 1.1, rep(0.68, length(panel_table_years)), 0.95), "in")
   table_grob$heights <- grid::unit(c(0.46, rep(0.3, nrow(gain_table))), "in")
-  alignment <- c(1, 0.5, 0, rep(1, length(panel_table_years)))
+  alignment <- c(1, 0.5, 0, rep(1, length(panel_table_years) + 1L))
   for (i in which(grepl("-fg$", table_grob$layout$name))) {
     hjust <- alignment[table_grob$layout$l[i]]
     table_grob$grobs[[i]]$hjust <- hjust
@@ -450,7 +457,7 @@ state_panel <- function(state) {
                          gp = grid::gpar(col = "gray40")),
       t = row, l = 1, r = ncol(table_grob))
   table_plot <- gridExtra::arrangeGrob(
-    grid::textGrob("D. Annual revenue gain vs. baseline", x = 0.02, hjust = 0,
+    grid::textGrob(paste("D. Annual gains vs. baseline; final column shows total revenue for", period_label), x = 0.02, hjust = 0,
                    gp = grid::gpar(fontsize = 12)), table_grob,
     ncol = 1, heights = c(0.12, 0.88)
   )
@@ -484,57 +491,13 @@ state_panel <- function(state) {
   gtable::gtable_add_padding(figure, grid::unit(c(18, 18, 22, 18), "pt"))
 }
 
-panel_figure <- gridExtra::marrangeGrob(lapply(panel_states, state_panel),
-                                      nrow = 1, ncol = 1, top = NULL)
-ggplot2::ggsave(file.path(manuscript_output_dir, "supp_state_panels.pdf"),
-                panel_figure,
-                width = 9, height = 13.5, bg = "white")
-
-# --- Baseline consumption vs. population: one paired page per state ------
-
-consumption_population_plot <- function(state) {
-  df <- unique(annual_summary_df[annual_summary_df$state_abbr == state &
-                                  annual_summary_df$scenario == "baseline" &
-                                  annual_summary_df$Calendar_Year <= max(panel_table_years),
-                                c("Calendar_Year", "cigarette_packs_smoked_total", "population")])
-  measures <- c("Consumption (million packs/year)", "Population (million people)")
-  data <- rbind(
-    data.frame(year = df$Calendar_Year, value = df$cigarette_packs_smoked_total / 1e6, measure = measures[1]),
-    data.frame(year = df$Calendar_Year, value = df$population / 1e6, measure = measures[2])
-  )
-  data$measure <- factor(data$measure, levels = measures)
-  key <- data[data$year %in% c(policy_year - 1L, policy_year), ]
-  key$number <- ifelse(key$measure == measures[1], sprintf("%.1f", key$value), sprintf("%.3f", key$value))
-  last_observed <- max(tbot$year[tbot$state == state])
-
-  ggplot2::ggplot(data, ggplot2::aes(year, value)) +
-    ggplot2::annotate("rect", xmin = last_observed + 0.5, xmax = Inf,
-                      ymin = -Inf, ymax = Inf, fill = "gray50", alpha = 0.08) +
-    ggplot2::geom_vline(xintercept = policy_year, linetype = "dotted", color = "gray55") +
-    ggplot2::geom_line(linewidth = 0.8, color = "gray25") +
-    ggplot2::geom_point(size = 1.3, color = "gray25") +
-    ggplot2::geom_point(data = key, size = 2.2, color = "#0072B2") +
-    ggplot2::geom_text(data = key, ggplot2::aes(label = number,
-                                               hjust = ifelse(year < policy_year, 1.15, -0.15)),
-                       vjust = -0.8, size = 3.8, color = "#0072B2") +
-    ggplot2::facet_wrap(~ measure, ncol = 1, scales = "free_y", axes = "all", axis.labels = "all") +
-    ggplot2::scale_x_continuous(breaks = sort(unique(c(seq(min(data$year), max(data$year), 5),
-                                                      policy_year, max(data$year)))),
-                               minor_breaks = seq(min(data$year), max(data$year))) +
-    ggplot2::scale_y_continuous(labels = scales::label_number(),
-                               expand = ggplot2::expansion(mult = c(0.08, 0.18))) +
-    ggplot2::labs(title = paste0(abbr_name(state), " (", state, "): Baseline"), x = "Fiscal year", y = NULL) +
-    ggplot2::theme_bw(base_size = 13) +
-    ggplot2::theme(strip.background = ggplot2::element_blank(),
-                   strip.text = ggplot2::element_text(hjust = 0, face = "bold"),
-                   panel.spacing.y = grid::unit(1, "lines"),
-                   panel.grid.major = ggplot2::element_line(color = "gray90", linewidth = 0.3),
-                   panel.grid.minor = ggplot2::element_line(color = "gray95", linewidth = 0.2),
-                   plot.margin = ggplot2::margin(12, 18, 12, 12))
+write_state_panels <- function() {
+  grDevices::pdf(file.path(manuscript_output_dir, "supp_state_panels.pdf"),
+                 width = 9, height = 13.5, bg = "white")
+  on.exit(grDevices::dev.off())
+  for (state in panel_states) {
+    grid::grid.newpage()
+    grid::grid.draw(state_panel(state))
+  }
 }
-
-consumption_population_figure <- gridExtra::marrangeGrob(
-  lapply(panel_states, consumption_population_plot), nrow = 1, ncol = 1, top = NULL
-)
-ggplot2::ggsave(file.path(manuscript_output_dir, "baseline_consumption_population.pdf"),
-                consumption_population_figure, width = 8.5, height = 9.5, bg = "white")
+write_state_panels()

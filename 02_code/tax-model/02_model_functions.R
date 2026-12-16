@@ -1,6 +1,6 @@
 # Core functions
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R", local = TRUE)
+source("02_code/tax-model/00_config.R", local = TRUE)
 
 #===============================================================================
 # cohort life-course smoking transitions, output prevalence
@@ -446,8 +446,8 @@ runstates <- function(fipscode, m.initiation.effect, m.cessation.effect){
 # Cigarette Tax Function
 tax_effectCalculation <- function(initprice, tax, startbc = 1908, endyear = 2200, policyYear,
                                   init_elasticities, cess_elasticities,
-                                  cesdecay = 0.2, apply_inflation_adjustment = FALSE,
-                                  inflation_adjustment_rate = 0.97) {
+                                  cesdecay = cessation_effect_decay, apply_inflation_adjustment = FALSE,
+                                  inflation_adjustment_rate) {
   ages <- 0:99
   periods <- startbc:endyear
   
@@ -462,9 +462,12 @@ tax_effectCalculation <- function(initprice, tax, startbc = 1908, endyear = 2200
     newprice <- initprice + tax * inflation
     pricechange <- (newprice - initprice) / ((newprice + initprice) / 2)
     
-    m.initiation.effect[, j] <- 1 + pricechange * init_elasticities
+    init_pct <- pricechange * init_elasticities
     # Positive cessation elasticities increase quitting after a tax increase.
-    m.cessation.effect[, j] <- 1 + pricechange * cess_elasticities * (1 - cesdecay)^time
+    cess_pct <- pricechange * cess_elasticities * (1 - cesdecay)^time
+
+    m.initiation.effect[, j] <- (2 + init_pct) / (2 - init_pct)
+    m.cessation.effect[, j] <- (2 + cess_pct) / (2 - cess_pct)
   }
   
   list(
@@ -599,7 +602,8 @@ pop_long_df <- function(workbook_path, sheet_name, lookup_df) {
 
 #===============================================================================
 # Project population beyond the last supplied year.
-pop_project <- function(df, start_year = 2025L, base_year = 2030L, end_year = 2035L) {
+pop_project <- function(df, start_year = population_growth_start_year,
+                        base_year = population_growth_base_year, end_year = year_max) {
   id_cols <- c("state_fips", "state_abbr", "sex", "AGE")
 
   pop_year <- function(year, value_name) {

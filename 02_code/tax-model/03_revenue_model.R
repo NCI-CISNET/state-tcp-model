@@ -1,7 +1,7 @@
 # Run the baseline model and prepare baseline revenue data.
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R", local = TRUE)
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/02_model_functions.R", local = TRUE)
+source("02_code/tax-model/00_config.R", local = TRUE)
+source("02_code/tax-model/02_model_functions.R", local = TRUE)
 use_packages(c("dplyr", "readxl", "openxlsx", "data.table"))
 
 
@@ -27,8 +27,7 @@ message("Saved baseline model results to: ", baseline_output_path)
 # --- Baseline prevalence ------------------------------------------------
 
 dir.create(data_output_dir, recursive = TRUE, showWarnings = FALSE)
-year_min <- 2010L
-year_max <- 2025L # Last observed year used to calibrate future revenue.
+baseline_year_max <- price_year # Last observed year used to calibrate future revenue.
 
 results_path <- file.path(model_output_dir, "baseline_results.rds")
 
@@ -42,7 +41,7 @@ for (i in seq_along(baseline_results)) {
   
   prev_list[[i]] <- prevalence_long_df(
     item$l_prev_out, "baseline", state_fips, item$df_mort.outputs$abbr[1],
-    NA_integer_, NA_real_, year_min, year_max
+    NA_integer_, NA_real_, year_min, baseline_year_max
   )[, c("state_fips", "state_abbr", "sex", "START_YOB", "END_YOB",
         "AGE", "Calendar_Year", "prevalence", "smokers", "population")]
 }
@@ -67,12 +66,7 @@ pop_source <- do.call(rbind, lapply(
 # Keep the shared population estimates through 2030, then project 2031-2035
 # using the average annual log growth rate from 2025 through 2030 for each
 # state/sex/age category.
-pop_df <- pop_project(
-  pop_source,
-  start_year = 2025L,
-  base_year = 2030L,
-  end_year = 2035L
-)
+pop_df <- pop_project(pop_source)
 pop_df <- pop_df[
   order(as.integer(pop_df$state_fips), pop_df$sex,
         pop_df$AGE, pop_df$Calendar_Year), , drop = FALSE]
@@ -81,7 +75,7 @@ pop_df$END_YOB <- pop_df$START_YOB
 names(pop_df)[names(pop_df) == "population_update"] <- "population"
 pop_df <- pop_df[, c("state_fips", "state_abbr", "sex", "START_YOB", "END_YOB", "AGE", "Calendar_Year", "population")]
 
-openxlsx::write.xlsx(pop_df, file.path(data_output_dir, "population.xlsx"), overwrite = TRUE)
+openxlsx::write.xlsx(pop_df, file.path(intermediate_dir, "population.xlsx"), overwrite = TRUE)
 
 pop_key <- paste(pop_df$state_fips, pop_df$sex, pop_df$AGE, pop_df$Calendar_Year, sep = "|")
 prev_key <- paste(sprintf("%02d", as.integer(prev_df$state_fips)), prev_df$sex,
@@ -92,7 +86,7 @@ pop_keep <- !is.na(pop_match)
 prev_df$population[pop_keep] <- pop_df$population[pop_match[pop_keep]]
 prev_df$smokers <- prev_df$prevalence * prev_df$population
 
-utils::write.csv(prev_df, file.path(data_output_dir, "baseline_prevalence.csv"), row.names = FALSE)
+utils::write.csv(prev_df, file.path(intermediate_dir, "baseline_prevalence.csv"), row.names = FALSE)
 
 
 # --- Baseline revenue --------------------------------------------------
@@ -126,7 +120,7 @@ cpd_df <- cpd_long_df(
                     data.table = FALSE),
   base_lookup,
   year_min,
-  year_max
+  baseline_year_max
 )
 
 base_df$row_id <- seq_len(nrow(base_df))
@@ -148,10 +142,10 @@ rev_cols <- c(
 base_rev <- base_rev[, rev_cols]
 
 base_rev$state_tax_rate_dollar <- base_rev$state_tax_rate_cent / 100
-cpd_weights <- c(2.5, 10, 20, 30, 40, 50)
 base_rev$avg_cpd <- as.numeric(
-  as.matrix(base_rev[, paste0("CAT", 1:6)]) %*% cpd_weights
+  as.matrix(base_rev[, paste0("CAT", 1:6)]) %*% cpd_category_values
 )
+base_rev$avg_cpd[is.na(base_rev$avg_cpd) & base_rev$AGE < 8L] <- 0
 revenue <- revenue_calc(
   base_rev$smokers,
   base_rev$avg_cpd,
@@ -184,6 +178,6 @@ base_rev <- dplyr::left_join(
 )
 base_rev$rev_scaled <- base_rev$rev_model * base_rev$scale_factor
 
-openxlsx::write.xlsx(base_rev,file.path(data_output_dir, "baseline_revenue.xlsx"),overwrite = TRUE)
-openxlsx::write.xlsx(scales, file.path(data_output_dir, "scaling_factors.xlsx"), overwrite = TRUE)
+openxlsx::write.xlsx(base_rev,file.path(intermediate_dir, "baseline_revenue.xlsx"),overwrite = TRUE)
+openxlsx::write.xlsx(scales, file.path(intermediate_dir, "scaling_factors.xlsx"), overwrite = TRUE)
 saveRDS(base_rev, file.path(model_output_dir, "baseline_revenue.rds"), compress = "xz")

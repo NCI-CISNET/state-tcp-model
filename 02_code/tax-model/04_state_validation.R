@@ -5,15 +5,15 @@
 
 # PA and OK provide two $1.00 increases, KY adds a smaller $0.50 increase. 
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/00_config.R", local = TRUE)
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/02_model_functions.R", local = TRUE)
+source("02_code/tax-model/00_config.R", local = TRUE)
+source("02_code/tax-model/02_model_functions.R", local = TRUE)
 
 use_packages("ggplot2")
 
 # --- Setup --------------------------------------------------------------
 
-val_min <- 2010L
-val_max <- 2025L
+val_min <- year_min
+val_max <- price_year
 
 state_cfg <- data.frame(
   state_fips = c("42", "40", "21"),
@@ -67,14 +67,14 @@ sim_state <- function(cfg, init_elasticities, cess_elasticities, intensity_elast
   noinf <- tax_effectCalculation(
     price, tax, startbc, endyear, policy_year,
     init_elasticities = init_elasticities, cess_elasticities = cess_elasticities,
-    cesdecay = 0.2, apply_inflation_adjustment = FALSE,
+    cesdecay = cessation_effect_decay, apply_inflation_adjustment = FALSE,
     inflation_adjustment_rate = inflation_adjustment_rate
   )
   
   inf <- tax_effectCalculation(
     price, tax, startbc, endyear, policy_year,
     init_elasticities = init_elasticities, cess_elasticities = cess_elasticities,
-    cesdecay = 0.2, apply_inflation_adjustment = TRUE,
+    cesdecay = cessation_effect_decay, apply_inflation_adjustment = TRUE,
     inflation_adjustment_rate = inflation_adjustment_rate
   )
   
@@ -97,8 +97,8 @@ sim_state <- function(cfg, init_elasticities, cess_elasticities, intensity_elast
     intensity_elasticities = intensity_elasticities
   )), models)
   
-  saveRDS(result, file.path(validation_model_dir, paste0(tolower(state), "_results.rds")), compress = "xz")
-  utils::write.csv(prev, file.path(model_validation_dir, paste0(tolower(state), "_prevalence.csv")), row.names = FALSE)
+  saveRDS(result, file.path(validation_dir, paste0(tolower(state), "_results.rds")), compress = "xz")
+  utils::write.csv(prev, file.path(validation_dir, paste0(tolower(state), "_prevalence.csv")), row.names = FALSE)
 }
 
 # --- Run simulations ----------------------------------------------------
@@ -205,7 +205,8 @@ policy_case <- function(input, spec, intensity_elasticities) {
   df$cpd_pct_change <- df$intensity_elasticities * df$percentage_change_in_price
 
   match_idx <- match(paste(df$state_fips, df$sex, df$AGE, df$Calendar_Year, sep = "|"), input$cpd$key)
-  df$cpd_after_tax <- input$cpd$avg_cpd[match_idx] * (1 + df$cpd_pct_change)
+  df$cpd_after_tax <- input$cpd$avg_cpd[match_idx] *
+    (2 + df$cpd_pct_change) / (2 - df$cpd_pct_change)
   revenue <- revenue_calc(df$smokers, df$cpd_after_tax, df$scenario_tax_rate_dollar)
   df$packs_smoked_model <- revenue$total_packs
   df$tax_revenue_model <- revenue$revenue
@@ -335,7 +336,7 @@ mort_data <- function(sim) {
 validation_sims <- setNames(
   lapply(state_cfg$state_abbr, function(state) {
     readRDS(file.path(
-      validation_model_dir,
+      validation_dir,
       paste0(tolower(state), "_results.rds")
     ))
   }),
@@ -343,7 +344,7 @@ validation_sims <- setNames(
 )
 validation_prev <- setNames(
   lapply(state_cfg$state_abbr, function(state) {
-    utils::read.csv(file.path(model_validation_dir, paste0(tolower(state), "_prevalence.csv")),stringsAsFactors = FALSE)}),
+    utils::read.csv(file.path(validation_dir, paste0(tolower(state), "_prevalence.csv")),stringsAsFactors = FALSE)}),
   state_cfg$state_abbr
 )
 
@@ -378,7 +379,7 @@ for (i in seq_len(nrow(state_cfg))) {
 }
 
 validation_comparison <- do.call(rbind, lapply(validation_results, `[[`, "comparison"))
-utils::write.csv(validation_comparison,file.path(model_validation_dir, "validation_comparison.csv"),row.names = FALSE)
+utils::write.csv(validation_comparison,file.path(validation_dir, "validation_comparison.csv"),row.names = FALSE)
 
 # --- Validation figure --------------------------------------------------
 
@@ -463,7 +464,7 @@ validation_plot <- ggplot2::ggplot() +
     override.aes = list(shape = 16, linetype = c("blank", "solid", "solid"))
   ))
 
-ggplot2::ggsave(file.path(model_validation_dir, "validation_revenue.png"), validation_plot,
+ggplot2::ggsave(file.path(validation_dir, "validation_revenue.png"), validation_plot,
                 width = 8.5, height = 11, dpi = 300, bg = "white")
-# ggplot2::ggsave(file.path(model_validation_dir, "validation_revenue.pdf"), validation_plot,
+# ggplot2::ggsave(file.path(validation_dir, "validation_revenue.pdf"), validation_plot,
 #                 width = 8.5, height = 11, bg = "white")

@@ -1,6 +1,6 @@
 # Project state revenue and health outcomes under future tax increases.
 
-source("/Users/wangmengyao/Desktop/Github/tax-modeling/02_code/tax-model/05_projection_core.R", local = TRUE)
+source("02_code/tax-model/05_projection_functions.R", local = TRUE)
 
 projection_output_path <- file.path(model_output_dir, "all_projection.rds")
 
