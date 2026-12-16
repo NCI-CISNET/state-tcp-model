@@ -41,7 +41,9 @@ age_elasticities <- function(ages, estimate, interval) {
 }
 init_elasticities <- age_elasticities(18:25, -0.423, c(-0.811, -0.036))
 cess_elasticities <- age_elasticities(26:99, 1.11, c(0.405, 1.815))
-intensity_elasticities <- age_elasticities(0:99, -0.28, c(-0.42, -0.14))
+intensity_elasticities <- age_elasticities(18:54, -0.150, c(-0.150 - 1.96 * 0.103, -0.150 + 1.96 * 0.103))
+intensity_55_plus <- age_elasticities(55:99, -0.531, c(-0.531 - 1.96 * 0.114, -0.531 + 1.96 * 0.114))
+intensity_elasticities[-1] <- intensity_elasticities[-1] + intensity_55_plus[-1]
 
 state_lookup <- data.frame(
   state_fips = c(
